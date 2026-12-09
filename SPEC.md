@@ -1,0 +1,86 @@
+# CJ Work Board — spec (v0 outline)
+
+Personal dashboard for 인치준 (JIRA user `chijun`, GitHub `InChiJun`).
+Local web app: Python 3 **stdlib only** server + static vanilla HTML/CSS/JS (no build step, no npm, no CDN).
+
+## Layout
+```
+jira-board/
+  server.py          # http.server based; serves static/ and /api/*
+  run.sh             # ./run.sh [--host H] [--port P]  (default 127.0.0.1:8790)
+  static/index.html, static/app.js, static/style.css
+  data/state.json    # user-entered per-issue fields (created on first save; gitignored-style local data)
+  data/cache/        # last fetched jira.json / prs.json (so the page loads even if a source is down)
+```
+
+## Data sources
+1. **JIRA** (board rapidView=134 "dev2", quick filter 646 `assignee = chijun`) via the installed CLI
+   `cubrid-jira` (https://github.com/vimkim/cubrid-jira). It handles credentials itself. Command:
+   ```
+   cubrid-jira jql '<JQL>' --output json --fields summary,status,priority,issuetype,updated --max 200
+   ```
+   JQL = `project in (CBRD, "CUBRID Manuals", "CUBRID APIs") AND status in (Open, Confirmed, Analysis, Develop, Handover, "To Do") AND assignee = chijun ORDER BY updatedDate DESC`
+   Output: one-line JSON of /rest/api/2/search (`issues[].key`, `issues[].fields.summary`, `.fields.status.{id,name}`, `.fields.priority.name`, `.fields.issuetype.name`, `.fields.updated`).
+   Column mapping by **status id** (from board config): OPEN = {1, 100201}; CONFIRMED = {100101}; ANALYSIS = {100301}; DEVELOP = {100302}; HANDOVER = {100303}. Unknown id → OPEN column (and keep the raw status name).
+   Issue URL: `https://jira.cubrid.org/browse/<KEY>`.
+   **Read-only. Never call transition/comment/update.**
+
+2. **PRs**. Intended source: team PR calendar `http://192.168.4.2:8770/?month=YYYY-MM&state=open&member=InChiJun&scope=all`.
+   That host is currently NOT reachable from this server (connection refused on all ports), and its response format is unknown.
+   So: implement source `"gh"` (works now) as the default, via `gh api graphql` (gh is authenticated):
+   - "to_review": `is:pr is:open review-requested:InChiJun org:CUBRID`
+   - "my_prs": `is:pr is:open author:InChiJun org:CUBRID`
+   Per PR fields: number, title, url, repository nameWithOwner, author login, createdAt, updatedAt, isDraft,
+   reviewDecision, reviewRequests (logins/team names), latest commit statusCheckRollup.state (SUCCESS/FAILURE/PENDING/ERROR/null),
+   and the CBRD key parsed from the title (`CBRD-\d+`, may be null). One graphql search call per list (first: 100).
+   Also keep `config.pr_dashboard_url` in the API so the UI can show an "원본 대시보드 열기" link to the 8770 page for the selected month.
+   Do not fake a parser for the 8770 page.
+
+## User-entered fields (per JIRA key, stored in data/state.json)
+- `server`: "" | "ssh1" | "ssh2" | "ssh3" | "ssh4"   (free text allowed too, max 32 chars)
+- `progress`: "" | "analysis_impl" (분석/구현) | "pr_review" (PR 리뷰) | "ci_test" (CI 테스트중)
+- `memo`: string (multi-line, max 4000 chars)
+- `updated_at`: ISO timestamp set by server on save
+State survives refresh; issues that vanish from JIRA keep their state in the file (don't delete).
+Write atomically (tmp file + os.replace).
+
+## HTTP API (JSON, UTF-8)
+- `GET /api/board` →
+  ```json
+  {"fetched_at": "...", "source_ok": true, "error": null,
+   "columns": ["OPEN","CONFIRMED","ANALYSIS","DEVELOP","HANDOVER"],
+   "issues": [{"key":"CBRD-1","summary":"..","status":"Develop","status_id":"100302","column":"DEVELOP",
+               "priority":"Major","type":"Bug","updated":"...","url":"https://jira.cubrid.org/browse/CBRD-1",
+               "server":"ssh2","progress":"pr_review","memo":"...","meta_updated_at":"..."}]}
+  ```
+  Served from cache; fetches if no cache yet. If the fetch fails, return last cache with `source_ok:false, error:"..."`.
+- `PUT /api/issues/<KEY>/meta` body `{"server"?,"progress"?,"memo"?}` (partial) → returns the saved meta. Validate KEY `^[A-Z][A-Z0-9]+-\d+$`, progress enum, lengths; 400 on bad input.
+- `GET /api/prs?month=YYYY-MM` →
+  ```json
+  {"fetched_at":"...","source":"gh","source_ok":true,"error":null,
+   "pr_dashboard_url":"http://192.168.4.2:8770/?month=2026-12&state=open&member=InChiJun&scope=all",
+   "to_review":[PR...], "my_prs":[PR...]}
+  ```
+  PR = `{"number","title","url","repo","author","created_at","updated_at","draft","review_decision","review_requests":[...],"ci":"SUCCESS|FAILURE|PENDING|ERROR|null","jira_key"}`.
+  Lists are open PRs (not month-filtered server-side); `month` only builds pr_dashboard_url. UI places them on the calendar.
+- `POST /api/refresh` body `{"what":"all"|"board"|"prs"}` → re-fetches the source(s), updates cache, returns `{"board":{ok,error,count},"prs":{ok,error,count}}`.
+- Static: `/` → static/index.html; `/static/*`. No directory listing, reject path traversal.
+
+Server: ThreadingHTTPServer, default bind 127.0.0.1:8790 (`--host/--port`). Subprocess calls with timeout (60s) and arg lists (no shell=True). Don't log secrets.
+
+## UI
+Single page, Korean labels, two tabs (or a top section + bottom section — tabs preferred): **칸반 보드** and **PR 캘린더**.
+
+Kanban: 5 columns OPEN/CONFIRMED/ANALYSIS/DEVELOP/HANDOVER with counts. Card shows:
+- key (link to JIRA, new tab) + summary (clamp 2-3 lines, full on hover/title), priority/type small badges
+- 서버: select ssh1–ssh4 / 미지정
+- 진행상태: 3-step segmented control 분석/구현 → PR 리뷰 → CI 테스트중 (click again to clear), visually a mini stepper
+- 메모: textarea; autosave on blur/debounced (~800ms) with a tiny "저장됨" indicator; collapsed preview when long
+- PRs linked to the issue (match jira_key from /api/prs) as small chips with CI color — nice-to-have
+Filters in header: text search, server filter, progress filter. Column card counts.
+
+PR calendar: month grid (Mon–Sun), prev/next/today navigation, month in URL hash. Each open PR is placed on its `created_at` date (local time KST). Two kinds distinguished by color + legend: "리뷰해야 할 PR" (to_review) and "내가 리뷰 요청한 PR" (my_prs). Chip: repo short name #number, title tooltip, CI dot, draft style. Click → opens PR. Above/beside the grid: two compact lists (each sorted by updated desc) for PRs, so nothing is lost when a PR was created in another month. Link "원본 대시보드 열기" → pr_dashboard_url.
+
+Header: title, last fetched time per source, **업데이트 버튼** (calls POST /api/refresh what=all, spinner, then reloads both views; shows source errors as a non-blocking banner). Keep the update button wired through one JS function `refreshAll()` so future update targets can be added.
+
+Style: clean, dense, readable; light theme with good contrast; responsive enough for a 1440px+ desktop; columns scroll horizontally on narrow screens. No external fonts/CDNs.

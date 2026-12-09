@@ -1,0 +1,16 @@
+[Unit]
+Description=CJ Work Board (JIRA kanban + PR calendar) on :8790
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=chijun
+Group=chijun
+WorkingDirectory=/home/chijun/workspace/skill/jira-board
+ExecStart=/home/chijun/workspace/skill/jira-board/deploy/start.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

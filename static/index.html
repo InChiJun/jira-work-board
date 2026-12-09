@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CJ Work Board</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-mark" aria-hidden="true"></span><h1>CJ Work Board</h1></div>
+  <nav class="tabs" role="tablist" aria-label="보기 전환">
+    <button class="tab" role="tab" id="tab-board" aria-controls="view-board" data-view="board">칸반 보드</button>
+    <button class="tab" role="tab" id="tab-prs" aria-controls="view-prs" data-view="prs">PR 캘린더</button>
+  </nav>
+  <div class="top-right">
+    <div class="fetched" id="fetched" aria-live="polite"></div>
+    <a class="btn done-link" id="link-done" href="#done" title="Resolve/Close된 이슈 모음">완료 업무</a>
+    <button class="btn primary" id="btn-refresh" type="button">
+      <span class="spinner" aria-hidden="true"></span><span class="label">업데이트</span>
+    </button>
+  </div>
+</header>
+
+<div id="banner" class="banner-wrap" role="status" aria-live="polite"></div>
+
+<main>
+  <section id="view-board" role="tabpanel" aria-labelledby="tab-board" hidden>
+    <div class="filters">
+      <label class="field grow"><span>검색</span>
+        <input type="search" id="f-text" placeholder="키 또는 제목, 메모" autocomplete="off"></label>
+      <label class="field"><span>서버</span>
+        <select id="f-server"><option value="">전체</option><option value="__none">미지정</option>
+          <option>ssh1</option><option>ssh2</option><option>ssh3</option><option>ssh4</option></select></label>
+      <label class="field"><span>진행상태</span>
+        <select id="f-progress"><option value="">전체</option><option value="__none">없음</option>
+          <option value="analysis_impl">분석/구현</option><option value="pr_review">PR 리뷰</option><option value="ci_test">CI 테스트중</option></select></label>
+      <label class="field"><span>Planned Version</span>
+        <select id="f-version"><option value="">전체</option><option value="__none">미지정</option></select></label>
+      <button class="btn ghost" id="f-reset" type="button">필터 초기화</button>
+      <span class="count-total" id="count-total"></span>
+    </div>
+    <div id="board" class="board"></div>
+  </section>
+
+  <section id="view-prs" role="tabpanel" aria-labelledby="tab-prs" hidden>
+    <div class="cal-head">
+      <div class="cal-nav">
+        <button class="btn icon" id="m-prev" type="button" aria-label="이전 달">&#8249;</button>
+        <h2 id="m-title" aria-live="polite"></h2>
+        <button class="btn icon" id="m-next" type="button" aria-label="다음 달">&#8250;</button>
+        <button class="btn ghost" id="m-today" type="button">오늘</button>
+      </div>
+      <div class="legend" aria-label="범례">
+        <span class="lg"><i class="sw kind-review"></i>리뷰해야 할 PR</span>
+        <span class="lg"><i class="sw kind-mine"></i>내가 리뷰 요청한 PR</span>
+        <span class="lg sep"><i class="dot ci-SUCCESS"></i>성공</span>
+        <span class="lg"><i class="dot ci-FAILURE"></i>실패</span>
+        <span class="lg"><i class="dot ci-PENDING"></i>진행중</span>
+        <span class="lg"><i class="dot ci-null"></i>없음</span>
+        <span class="lg"><i class="sw draft"></i>Draft</span>
+      </div>
+      <a class="btn ghost" id="dash-link" target="_blank" rel="noopener noreferrer" hidden>원본 대시보드 열기 &#8599;</a>
+    </div>
+    <div class="cal-layout">
+      <div id="cal" class="cal"></div>
+      <aside class="pr-lists">
+        <section class="pr-list" aria-labelledby="h-review"><h3 id="h-review"><i class="sw kind-review"></i>리뷰해야 할 PR <span class="n" id="n-review"></span></h3><ul id="list-review"></ul></section>
+        <section class="pr-list" aria-labelledby="h-mine"><h3 id="h-mine"><i class="sw kind-mine"></i>내가 리뷰 요청한 PR <span class="n" id="n-mine"></span></h3><ul id="list-mine"></ul></section>
+      </aside>
+    </div>
+  </section>
+  <section id="view-done" aria-labelledby="h-done" hidden>
+    <div class="done-head">
+      <a class="btn ghost" href="#board">← 보드로</a>
+      <h2 id="h-done">완료한 업무</h2>
+      <span class="count-total" id="done-count"></span>
+    </div>
+    <div class="filters">
+      <label class="field grow"><span>검색</span>
+        <input type="search" id="d-text" placeholder="키, 제목, 메모, 버전" autocomplete="off"></label>
+      <label class="field"><span>연도</span><select id="d-year"><option value="">전체</option></select></label>
+      <label class="field"><span>Type</span><select id="d-type"><option value="">전체</option></select></label>
+      <label class="field"><span>Resolution</span><select id="d-res"><option value="">전체</option></select></label>
+    </div>
+    <div id="done-list" class="done-list"></div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

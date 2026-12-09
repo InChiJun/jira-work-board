@@ -1,0 +1,9 @@
+# local runtime data (memos, server/progress state, fetched caches)
+data/
+# tooling / build noise
+__pycache__/
+*.pyc
+.omc/
+**/.omc/
+.mock/
+.review/

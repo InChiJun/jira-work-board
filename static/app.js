@@ -1,0 +1,551 @@
+'use strict';
+(() => {
+const COLUMNS_DEFAULT = ['OPEN', 'CONFIRMED', 'ANALYSIS', 'DEVELOP', 'HANDOVER'];
+const STEPS = [['analysis_impl', '분석/구현'], ['pr_review', 'PR 리뷰'], ['ci_test', 'CI 테스트중']];
+const SERVERS = ['ssh1', 'ssh2', 'ssh3', 'ssh4'];
+const CI_LABEL = { SUCCESS: '성공', FAILURE: '실패', ERROR: '오류', PENDING: '진행중', EXPECTED: '대기', null: 'CI 없음' };
+const DOW = ['월', '화', '수', '목', '금', '토', '일'];
+const MEMO_DEBOUNCE = 800;
+
+const $ = (id) => document.getElementById(id);
+const state = {
+  view: 'board', month: null,
+  board: null, boardErr: null, boardLoaded: false,
+  prs: null, prsErr: null, prsMonth: null,
+  prsByKey: new Map(),
+  expanded: new Set(),
+  cards: new Map(),
+  banners: new Map(),
+};
+
+/* ---------- helpers ---------- */
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === 'class') n.className = v;
+    else if (k === 'text') n.textContent = v;
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of kids) if (c != null) n.append(c.nodeType ? c : document.createTextNode(c));
+  return n;
+}
+const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? u : '#');
+async function api(path, opts) {
+  const o = Object.assign({ headers: {} }, opts);
+  if (o.body !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(o.body); }
+  const r = await fetch(path, o);
+  let data = null;
+  try { data = await r.json(); } catch (_) { /* non-json */ }
+  if (!r.ok) throw new Error((data && (data.error || data.message)) || `HTTP ${r.status}`);
+  return data;
+}
+const kstFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' });
+const kstTimeFmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+const kstDate = (iso) => { if (!iso) return null; const d = new Date(iso); return isNaN(d) ? null : kstFmt.format(d); };
+const fmtTime = (iso) => { const d = new Date(iso); if (isNaN(d)) return '-'; const p = Object.fromEntries(kstTimeFmt.formatToParts(d).map((x) => [x.type, x.value])); return `${p.month}-${p.day} ${p.hour}:${p.minute}`; };
+function rel(iso) {
+  const s = (Date.now() - new Date(iso)) / 1000;
+  if (!(s >= 0)) return '';
+  if (s < 3600) return `${Math.max(1, Math.floor(s / 60))}분 전`;
+  if (s < 86400) return `${Math.floor(s / 3600)}시간 전`;
+  return `${Math.floor(s / 86400)}일 전`;
+}
+const todayKst = () => kstFmt.format(new Date());
+const repoShort = (r) => (r || '').split('/').pop();
+
+/* ---------- banners ---------- */
+function setBanner(id, msg, cls) {
+  if (!msg) state.banners.delete(id); else state.banners.set(id, { msg, cls });
+  const wrap = $('banner'); wrap.replaceChildren();
+  for (const [bid, b] of state.banners) {
+    wrap.append(el('div', { class: 'banner ' + (b.cls || '') },
+      el('div', { class: 'msg', text: b.msg }),
+      el('button', { type: 'button', 'aria-label': '알림 닫기', text: '×', onclick: () => setBanner(bid, null) })));
+  }
+}
+
+/* ---------- board ---------- */
+const filters = () => ({ text: $('f-text').value.trim().toLowerCase(), server: $('f-server').value, progress: $('f-progress').value, version: $('f-version').value });
+function matches(i, f) {
+  if (f.server) { if (f.server === '__none' ? i.server : i.server !== f.server) return false; }
+  if (f.progress) { if (f.progress === '__none' ? i.progress : i.progress !== f.progress) return false; }
+  const pv = i.planned_versions || [];
+  if (f.version) { if (f.version === '__none' ? pv.length : !pv.includes(f.version)) return false; }
+  if (f.text && !`${i.key} ${i.summary} ${i.memo || ''} ${pv.join(' ')}`.toLowerCase().includes(f.text)) return false;
+  return true;
+}
+
+// Planned-version order within a column: guava → huckleberry → other versions (alphabetical) → none.
+// Stable sort, so the server's updated-desc order is kept inside each version group.
+const VERSION_ORDER = ['guava', 'huckleberry'];
+function versionRank(i) {
+  const pv = (i.planned_versions || []).map((v) => v.toLowerCase());
+  if (!pv.length) return [VERSION_ORDER.length + 1, ''];
+  const known = pv.map((v) => VERSION_ORDER.indexOf(v)).filter((x) => x >= 0);
+  if (known.length) return [Math.min(...known), ''];
+  return [VERSION_ORDER.length, [...pv].sort()[0]];
+}
+function sortByVersion(list) {
+  return list.map((i, n) => ({ i, n, r: versionRank(i) }))
+    .sort((a, b) => a.r[0] - b.r[0] || a.r[1].localeCompare(b.r[1]) || a.n - b.n)
+    .map((x) => x.i);
+}
+// Issue type → colour class
+const TYPE_CLASS = { 'correct error': 't-bug', 'improve function/performance': 't-improve', 'refactoring': 't-refactor', 'task': 't-task' };
+function syncVersionFilter() {
+  const sel = $('f-version'), cur = sel.value;
+  const names = [...new Set(((state.board && state.board.issues) || []).flatMap((i) => i.planned_versions || []))].sort();
+  const want = ['', '__none', ...names].join('\n');
+  if ([...sel.options].map((o) => o.value).join('\n') === want) return;
+  while (sel.options.length > 2) sel.remove(2);
+  for (const n of names) sel.append(el('option', { value: n, text: n }));
+  sel.value = names.includes(cur) || cur === '__none' ? cur : '';
+}
+function buildCard(issue) {
+  const c = { key: issue.key, dirty: false, inflight: false, again: false, timer: null, fadeTimer: null };
+  c.link = el('a', { class: 'key', target: '_blank', rel: 'noopener noreferrer' });
+  c.prio = el('span', { class: 'badge' });
+  c.type = el('span', { class: 'badge' });
+  c.raw = el('span', { class: 'badge raw' });
+  c.ver = el('span', { class: 'badge ver' });
+  c.summary = el('p', { class: 'summary' });
+  c.server = el('select', { id: `srv-${issue.key}`, 'aria-label': `${issue.key} 서버` });
+  c.server.append(el('option', { value: '', text: '미지정' }));
+  for (const s of SERVERS) c.server.append(el('option', { value: s, text: s }));
+  c.server.addEventListener('change', () => saveMeta(c, { server: c.server.value }));
+  c.steps = STEPS.map(([val, label], idx) => {
+    const b = el('button', { type: 'button', class: 'step', text: label, 'aria-pressed': 'false', title: '다시 누르면 해제' });
+    b.addEventListener('click', () => {
+      const next = c.issue.progress === val ? '' : val;
+      const prev = c.issue.progress;
+      c.issue.progress = next; paintSteps(c);
+      saveMeta(c, { progress: next }, undefined, () => { if (c.issue.progress === next) { c.issue.progress = prev; paintSteps(c); } });
+    });
+    b._idx = idx; b._val = val; return b;
+  });
+  c.save = el('span', { class: 'save', role: 'status' });
+  c.memo = el('textarea', { rows: '2', maxlength: '4000', placeholder: '메모', 'aria-label': `${issue.key} 메모` });
+  c.memo.addEventListener('input', () => {
+    c.dirty = true; clearTimeout(c.timer);
+    setSave(c, '', '');
+    c.timer = setTimeout(() => flushMemo(c), MEMO_DEBOUNCE);
+  });
+  c.memo.addEventListener('blur', () => flushMemo(c));
+  c.chips = el('div', { class: 'pr-chips' });
+  c.root = el('article', { class: 'card', 'data-key': issue.key },
+    el('div', { class: 'card-top' }, c.link, c.ver, c.prio, c.type, c.raw),
+    c.summary,
+    el('div', { class: 'row' }, el('label', { for: `srv-${issue.key}`, text: '서버' }), c.server),
+    el('div', { class: 'row', role: 'group', 'aria-label': '진행상태' }, el('span', { class: 'lbl', text: '진행' }), el('div', { class: 'stepper' }, ...c.steps)),
+    el('div', { class: 'memo' }, el('div', { class: 'memo-head' }, el('span', { class: 'lbl', text: '메모' }), c.save), c.memo),
+    c.chips);
+  return c;
+}
+function paintSteps(c) {
+  const cur = STEPS.findIndex(([v]) => v === c.issue.progress);
+  c.steps.forEach((b, i) => {
+    b.classList.toggle('cur', i === cur); b.classList.toggle('done', cur >= 0 && i < cur);
+    b.setAttribute('aria-pressed', String(i === cur));
+  });
+}
+function chipFor(pr, kind) {
+  return el('a', { class: `chip kind-${kind}${pr.draft ? ' draft' : ''}`, href: safeUrl(pr.url), target: '_blank', rel: 'noopener noreferrer',
+    title: `${pr.title}\n${pr.repo}#${pr.number} · ${pr.author || ''}${pr.draft ? ' · Draft' : ''} · CI ${CI_LABEL[pr.ci] || CI_LABEL.null}` },
+  el('i', { class: `dot ci-${pr.ci || 'null'}` }), el('span', { class: 'sr', text: 'CI ' + (CI_LABEL[pr.ci] || CI_LABEL.null) }),
+  el('span', { class: 't', text: `${repoShort(pr.repo)} #${pr.number}` }));
+}
+function updateCard(c, issue) {
+  const old = c.issue;
+  if (old && (c.pending || (old.meta_updated_at && (!issue.meta_updated_at || old.meta_updated_at > issue.meta_updated_at)))) {
+    // response older than what this card already saved (or a save is still queued): keep local meta
+    issue = Object.assign({}, issue, { server: old.server, progress: old.progress, memo: old.memo, meta_updated_at: old.meta_updated_at });
+  }
+  c.issue = issue;
+  c.link.textContent = issue.key; c.link.href = safeUrl(issue.url);
+  c.prio.textContent = issue.priority || ''; c.prio.hidden = !issue.priority;
+  c.prio.className = 'badge' + (/blocker|critical|urgent/i.test(issue.priority || '') ? ' p-high' : /major|high/i.test(issue.priority || '') ? ' p-mid' : '');
+  c.type.textContent = issue.type || ''; c.type.hidden = !issue.type;
+  c.type.className = 'badge type ' + (TYPE_CLASS[(issue.type || '').toLowerCase()] || '');
+  c.root.dataset.type = TYPE_CLASS[(issue.type || '').toLowerCase()] || '';
+  const pv = issue.planned_versions || [];
+  c.ver.textContent = pv.join(', '); c.ver.hidden = !pv.length; c.ver.title = pv.length ? 'Planned Version: ' + pv.join(', ') : '';
+  const rawNeeded = issue.status && issue.column && issue.status.toUpperCase() !== issue.column;
+  c.raw.textContent = rawNeeded ? issue.status : ''; c.raw.hidden = !rawNeeded;
+  c.summary.textContent = issue.summary || ''; c.summary.title = issue.summary || '';
+  const srv = issue.server || '';
+  if (srv && ![...c.server.options].some((o) => o.value === srv)) c.server.append(el('option', { value: srv, text: srv }));
+  if (document.activeElement !== c.server) c.server.value = srv;
+  paintSteps(c);
+  const memoBusy = document.activeElement === c.memo || c.dirty || c.inflight;
+  if (!memoBusy && c.memo.value !== (issue.memo || '')) c.memo.value = issue.memo || '';
+  c.chips.replaceChildren();
+  for (const { pr, kind } of state.prsByKey.get(issue.key) || []) c.chips.append(chipFor(pr, kind));
+  c.chips.hidden = !c.chips.childElementCount;
+}
+function setSave(c, cls, text) {
+  clearTimeout(c.fadeTimer);
+  c.save.className = 'save ' + cls; c.save.textContent = text;
+  if (cls === 'ok') c.fadeTimer = setTimeout(() => { if (c.save.classList.contains('ok')) c.save.textContent = ''; }, 3000);
+}
+function flushMemo(c) {
+  clearTimeout(c.timer);
+  if (!c.dirty) return;
+  if (c.inflight) { c.again = true; return; }
+  const value = c.memo.value;
+  c.dirty = false;
+  saveMeta(c, { memo: value }, value);
+}
+function saveMeta(c, patch, memoSent, onFail) {
+  if ('memo' in patch) return doSaveMeta(c, patch, memoSent, onFail);
+  // server/progress: serialize per card so out-of-order PUTs can't leave the server with an older click
+  c.pending = (c.pending || 0) + 1;
+  c.chain = (c.chain || Promise.resolve()).then(() => doSaveMeta(c, patch, memoSent, onFail)).finally(() => { c.pending--; });
+  return c.chain;
+}
+async function doSaveMeta(c, patch, memoSent, onFail) {
+  const isMemo = 'memo' in patch;
+  if (isMemo) c.inflight = true;
+  setSave(c, 'saving', '저장 중…');
+  try {
+    const saved = await api(`/api/issues/${encodeURIComponent(c.key)}/meta`, { method: 'PUT', body: patch });
+    if (saved && typeof saved === 'object') {
+      for (const k of ['server', 'progress', 'memo']) if (k in patch && k in saved && k !== 'memo') c.issue[k] = saved[k];
+      if (saved.updated_at) c.issue.meta_updated_at = saved.updated_at;
+    }
+    if (isMemo) c.issue.memo = memoSent;
+    setSave(c, 'ok', '저장됨');
+  } catch (e) {
+    if (isMemo) c.dirty = true;
+    setSave(c, 'fail', '저장 실패');
+    c.save.title = e.message;
+    if (onFail) onFail();
+  } finally {
+    if (isMemo) {
+      c.inflight = false;
+      if (c.again || (c.dirty && c.save.classList.contains('ok'))) { c.again = false; flushMemo(c); }
+    }
+  }
+}
+
+function renderBoard() {
+  const root = $('board');
+  if (!state.boardLoaded) {
+    if (state.boardErr) { root.replaceChildren(el('div', { class: 'state-box err' }, el('p', { text: '보드를 불러오지 못했습니다: ' + state.boardErr }), el('button', { class: 'btn', type: 'button', text: '다시 시도', onclick: loadBoard }))); return; }
+    root.replaceChildren(...COLUMNS_DEFAULT.map((n) => el('div', { class: 'col', 'data-col': n }, el('div', { class: 'col-head' }, n), el('div', { class: 'col-body' }, el('div', { class: 'skel' }), el('div', { class: 'skel' })))));
+    return;
+  }
+  syncVersionFilter();
+  const b = state.board, f = filters();
+  const cols = b.columns && b.columns.length ? b.columns : COLUMNS_DEFAULT;
+  const seen = new Set();
+  let shown = 0;
+  // ensure columns exist
+  const colEls = new Map();
+  for (const old of [...root.children]) { if (!old.dataset.col || !cols.includes(old.dataset.col) || !old._body) old.remove(); else colEls.set(old.dataset.col, old); }
+  cols.forEach((name, idx) => {
+    let col = colEls.get(name);
+    if (!col) {
+      const cnt = el('span', { class: 'cnt' });
+      const body = el('div', { class: 'col-body' });
+      col = el('section', { class: 'col', 'data-col': name, 'aria-label': name }, el('div', { class: 'col-head' }, el('span', { text: name }), cnt), body);
+      col._body = body; col._cnt = cnt; col._empty = el('div', { class: 'empty' });
+    }
+    if (root.children[idx] !== col) root.insertBefore(col, root.children[idx] || null);
+    const items = sortByVersion(b.issues.filter((i) => (i.column || cols[0]) === name));
+    const vis = items.filter((i) => matches(i, f));
+    shown += vis.length;
+    col._cnt.textContent = vis.length === items.length ? items.length : `${vis.length}/${items.length}`;
+    let pos = 0;
+    for (const issue of items) {
+      let c = state.cards.get(issue.key);
+      if (!c) { c = buildCard(issue); state.cards.set(issue.key, c); }
+      updateCard(c, issue);
+      seen.add(issue.key);
+      c.root.hidden = !matches(issue, f);
+      if (col._body.children[pos] !== c.root) col._body.insertBefore(c.root, col._body.children[pos] || null);
+      pos++;
+    }
+    col._empty.textContent = items.length ? '조건에 맞는 이슈가 없습니다' : '이슈 없음';
+    col._empty.hidden = vis.length > 0;
+    if (col._empty.parentNode !== col._body || col._body.lastChild !== col._empty) col._body.append(col._empty);
+  });
+  for (const [k, c] of state.cards) if (!seen.has(k)) { if (c.root.contains(document.activeElement)) continue; c.root.remove(); state.cards.delete(k); }
+  $('count-total').textContent = `${shown} / ${b.issues.length}건`;
+}
+
+async function loadBoard() {
+  try {
+    state.board = await api('/api/board'); state.boardErr = null; state.boardLoaded = true;
+    setBanner('board', state.board.source_ok === false ? `JIRA 조회 실패 (캐시 표시 중): ${state.board.error || '알 수 없는 오류'}` : null);
+  } catch (e) { state.boardErr = e.message; if (!state.boardLoaded) setBanner('board', null); else setBanner('board', 'JIRA 보드 로드 실패: ' + e.message, 'err'); }
+  renderBoard(); renderFetched();
+}
+
+/* ---------- PRs ---------- */
+const monthOk = (m) => /^\d{4}-(0[1-9]|1[0-2])$/.test(m || '');
+const shiftMonth = (m, d) => { const [y, mo] = m.split('-').map(Number); const t = y * 12 + (mo - 1) + d; return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`; };
+
+function indexPrs() {
+  state.prsByKey = new Map();
+  if (!state.prs) return;
+  for (const [list, kind] of [[state.prs.to_review, 'review'], [state.prs.my_prs, 'mine']]) {
+    for (const pr of list || []) {
+      if (!pr.jira_key) continue;
+      if (!state.prsByKey.has(pr.jira_key)) state.prsByKey.set(pr.jira_key, []);
+      state.prsByKey.get(pr.jira_key).push({ pr, kind });
+    }
+  }
+}
+async function loadPrs() {
+  const month = state.month;
+  try {
+    const data = await api('/api/prs?month=' + encodeURIComponent(month));
+    if (month !== state.month) return;
+    state.prs = data; state.prsErr = null; state.prsMonth = month;
+    setBanner('prs', data.source_ok === false ? `PR 조회 실패 (캐시 표시 중): ${data.error || '알 수 없는 오류'}` : null);
+  } catch (e) { state.prsErr = e.message; setBanner('prs', 'PR 로드 실패: ' + e.message, 'err'); }
+  indexPrs(); renderCalendar(); renderLists(); renderFetched();
+  if (state.board) renderBoard();
+}
+
+function prChip(pr, kind) { return chipFor(pr, kind); }
+function renderCalendar() {
+  const [y, m] = state.month.split('-').map(Number);
+  $('m-title').textContent = `${y}년 ${m}월`;
+  const link = $('dash-link');
+  const url = state.prs && state.prs.pr_dashboard_url;
+  link.hidden = !url; if (url) link.href = safeUrl(url);
+  const root = $('cal');
+  if (!state.prs) { root.replaceChildren(state.prsErr ? el('div', { class: 'state-box err' }, el('p', { text: 'PR을 불러오지 못했습니다: ' + state.prsErr }), el('button', { class: 'btn', type: 'button', text: '다시 시도', onclick: loadPrs })) : el('div', { class: 'skel', style: 'height:480px' })); return; }
+  const byDate = new Map();
+  for (const [list, kind] of [[state.prs.to_review, 'review'], [state.prs.my_prs, 'mine']]) {
+    for (const pr of list || []) { const d = kstDate(pr.created_at); if (!d) continue; if (!byDate.has(d)) byDate.set(d, []); byDate.get(d).push({ pr, kind }); }
+  }
+  const first = new Date(Date.UTC(y, m - 1, 1));
+  const lead = (first.getUTCDay() + 6) % 7;
+  const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const rows = Math.ceil((lead + dim) / 7);
+  const today = todayKst();
+  const grid = el('div', { class: 'cal-grid', role: 'grid', 'aria-label': `${y}년 ${m}월` });
+  DOW.forEach((d, i) => grid.append(el('div', { class: 'dow' + (i > 4 ? ' we' : ''), role: 'columnheader', text: d })));
+  for (let i = 0; i < rows * 7; i++) {
+    const dt = new Date(Date.UTC(y, m - 1, 1 - lead + i));
+    const iso = dt.toISOString().slice(0, 10);
+    const out = dt.getUTCMonth() !== m - 1;
+    const items = byDate.get(iso) || [];
+    const open = state.expanded.has(iso);
+    const list = open ? items : items.slice(0, 3);
+    const cell = el('div', { class: 'day' + (out ? ' out' : '') + (iso === today ? ' today' : ''), role: 'gridcell', 'aria-label': `${iso} PR ${items.length}건` },
+      el('div', { class: 'dn' }, el('span', { text: String(dt.getUTCDate()) })));
+    for (const it of list) cell.append(prChip(it.pr, it.kind));
+    if (items.length > 3) cell.append(el('button', { type: 'button', class: 'more', text: open ? '접기' : `+${items.length - 3}개 더보기`, 'aria-expanded': String(open),
+      onclick: () => { open ? state.expanded.delete(iso) : state.expanded.add(iso); renderCalendar(); } }));
+    grid.append(cell);
+  }
+  root.replaceChildren(grid);
+}
+function renderLists() {
+  for (const [ul, nEl, key, kind] of [[$('list-review'), $('n-review'), 'to_review', 'review'], [$('list-mine'), $('n-mine'), 'my_prs', 'mine']]) {
+    const list = state.prs ? (state.prs[key] || []).slice().sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || '')) : [];
+    nEl.textContent = state.prs ? `${list.length}건` : '';
+    ul.replaceChildren();
+    if (!state.prs) { ul.append(el('li', { class: 'empty-li', text: state.prsErr ? '불러오지 못했습니다' : '불러오는 중…' })); continue; }
+    if (!list.length) { ul.append(el('li', { class: 'empty-li', text: '열린 PR이 없습니다' })); continue; }
+    for (const pr of list) {
+      const meta = el('div', { class: 'pl' },
+        el('i', { class: `dot ci-${pr.ci || 'null'}`, title: 'CI ' + (CI_LABEL[pr.ci] || CI_LABEL.null) }),
+        el('span', { class: 'repo', text: `${repoShort(pr.repo)}#${pr.number}` }),
+        el('span', { text: pr.author || '' }),
+        pr.draft ? el('span', { class: 'badge', text: 'Draft' }) : null,
+        pr.review_decision ? el('span', { class: 'badge', text: pr.review_decision }) : null,
+        pr.jira_key ? el('span', { class: 'badge', text: pr.jira_key }) : null,
+        el('span', { text: pr.updated_at ? rel(pr.updated_at) : '', title: pr.updated_at ? fmtTime(pr.updated_at) : '' }));
+      ul.append(el('li', { class: pr.draft ? 'draft' : '' },
+        el('a', { class: 'pt', href: safeUrl(pr.url), target: '_blank', rel: 'noopener noreferrer', text: pr.title || '(제목 없음)' }), meta));
+    }
+  }
+}
+function setMonth(m, push) {
+  if (!monthOk(m)) m = todayKst().slice(0, 7);
+  if (m !== state.month) { state.month = m; state.prs = null; state.prsErr = null; renderCalendar(); renderLists(); loadPrs(); }
+  if (push) location.hash = `#prs/${m}`;
+}
+
+/* ---------- header / views ---------- */
+function renderFetched() {
+  const box = $('fetched'); box.replaceChildren();
+  const add = (l, iso) => box.append(el('div', {}, l + ' ', el('b', { text: iso ? fmtTime(iso) : '-' })));
+  add('JIRA', state.board && state.board.fetched_at);
+  add('PR', state.prs && state.prs.fetched_at);
+}
+function showView(v) {
+  state.view = v;
+  $('view-done').hidden = v !== 'done';
+  $('link-done').classList.toggle('on', v === 'done');
+  if (v === 'done' && !state.doneLoaded) loadDone();
+  for (const t of document.querySelectorAll('.tab')) t.setAttribute('aria-selected', String(t.dataset.view === v));
+  $('view-board').hidden = v !== 'board'; $('view-prs').hidden = v !== 'prs';
+}
+function onHash() {
+  const m = /^#(board|prs|done)(?:\/(\d{4}-\d{2}))?$/.exec(location.hash);
+  const v = m ? m[1] : 'board';
+  showView(v);
+  setMonth(m && m[2] && monthOk(m[2]) ? m[2] : (state.month || todayKst().slice(0, 7)), false);
+}
+
+async function refreshAll() {
+  const btn = $('btn-refresh');
+  if (btn.disabled) return;
+  btn.disabled = true; btn.classList.add('is-loading'); btn.querySelector('.label').textContent = '업데이트 중…';
+  try {
+    const r = await api('/api/refresh', { method: 'POST', body: { what: 'all' } });
+    setBanner('refresh-all', null);
+    await Promise.all([loadBoard(), loadPrs(), state.doneLoaded || state.view === 'done' ? loadDone() : null]);
+    for (const [k, label] of [['board', 'JIRA'], ['prs', 'PR'], ['done', '완료 업무']]) {
+      const s = r && r[k];
+      if (s && s.ok === false) setBanner('refresh-' + k, `${label} 업데이트 실패: ${s.error || '알 수 없는 오류'}`, 'err');
+      else setBanner('refresh-' + k, null);
+    }
+  } catch (e) {
+    setBanner('refresh-all', '업데이트 요청 실패: ' + e.message, 'err');
+  } finally {
+    btn.disabled = false; btn.classList.remove('is-loading'); btn.querySelector('.label').textContent = '업데이트';
+  }
+}
+
+/* ---------- completed work (hidden page, #done) ---------- */
+async function loadDone() {
+  const list = $('done-list');
+  if (!state.doneLoaded) list.replaceChildren(el('div', { class: 'empty', text: '불러오는 중…' }));
+  try {
+    const d = await api('/api/done');
+    // don't let a reload overwrite memos that are unsaved or still saving
+    for (const i of d.issues || []) { const s = doneSaves.get(i.key); if (s && (s.dirty || s.inflight)) i.memo = s.issue.memo; }
+    state.done = d; state.doneLoaded = true;
+    setBanner('src-done', d.source_ok === false ? `완료 업무 업데이트 실패(캐시 표시 중): ${d.error || ''}` : null, 'err');
+    syncDoneFilters(); renderDone();
+  } catch (e) {
+    if (!state.doneLoaded) list.replaceChildren(el('div', { class: 'empty', text: '불러오기 실패: ' + e.message }));
+    else setBanner('src-done', '완료 업무 불러오기 실패: ' + e.message, 'err');
+  }
+}
+function fillSelect(id, values) {
+  const sel = $(id), cur = sel.value;
+  while (sel.options.length > 1) sel.remove(1);
+  for (const v of values) sel.append(el('option', { value: v, text: v }));
+  sel.value = values.includes(cur) ? cur : '';
+}
+function syncDoneFilters() {
+  const is = state.done.issues || [];
+  const uniq = (f) => [...new Set(is.map(f).filter(Boolean))];
+  fillSelect('d-year', uniq((i) => (kstDate(i.resolved) || '').slice(0, 4)).sort().reverse());
+  fillSelect('d-type', uniq((i) => i.type).sort());
+  fillSelect('d-res', uniq((i) => i.resolution).sort());
+}
+// Editable memo on the completed page: debounced autosave (800ms) + on blur, one PUT in flight per key.
+const doneSaves = new Map();
+function doneMemo(i) {
+  const st = el('span', { class: 'save', role: 'status' });
+  const ta = el('textarea', { class: 'd-memo-input', rows: '1', maxlength: '4000', placeholder: '메모 추가', 'aria-label': `${i.key} 메모`, 'data-key': i.key });
+  ta.value = i.memo || '';
+  const s = doneSaves.get(i.key) || { timer: 0, inflight: false, again: false };
+  doneSaves.set(i.key, s);
+  s.ta = ta; s.st = st; s.issue = i;
+  if (s.inflight) { st.className = 'save saving'; st.textContent = '저장 중…'; }
+  const fit = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight + 2, 320) + 'px'; };
+  ta.addEventListener('input', () => { i.memo = ta.value; s.dirty = true; clearTimeout(s.timer); s.timer = setTimeout(() => saveDoneMemo(i.key), 800); fit(); });
+  ta.addEventListener('blur', () => { if (s.dirty) { clearTimeout(s.timer); saveDoneMemo(i.key); } });
+  requestAnimationFrame(fit);
+  return el('div', { class: 'd-memo' }, ta, st);
+}
+async function saveDoneMemo(key) {
+  const s = doneSaves.get(key);
+  if (!s) return;
+  if (s.inflight) { s.again = true; return; }
+  s.inflight = true; s.dirty = false;
+  const memo = s.issue.memo || '';
+  s.st.className = 'save saving'; s.st.textContent = '저장 중…';
+  try {
+    const saved = await api(`/api/issues/${encodeURIComponent(key)}/meta`, { method: 'PUT', body: { memo } });
+    if (saved && saved.updated_at) s.issue.meta_updated_at = saved.updated_at;
+    s.st.className = 'save ok'; s.st.textContent = '저장됨'; s.st.title = '';
+  } catch (e) {
+    s.dirty = true;
+    s.st.className = 'save fail'; s.st.textContent = '저장 실패'; s.st.title = e.message;
+  } finally {
+    s.inflight = false;
+    if (s.again) { s.again = false; saveDoneMemo(key); }
+  }
+}
+function renderDone() {
+  if (!state.doneLoaded) return;
+  // keep typing intact across re-renders (refresh / filter change)
+  const act = document.activeElement;
+  const focusKey = act && act.classList && act.classList.contains('d-memo-input') ? act.dataset.key : null;
+  const sel = focusKey ? [act.selectionStart, act.selectionEnd] : null;
+  setTimeout(() => {
+    if (!focusKey) return;
+    const ta = document.querySelector(`.d-memo-input[data-key="${CSS.escape(focusKey)}"]`);
+    if (ta) { ta.focus(); try { ta.setSelectionRange(sel[0], sel[1]); } catch (_) { /* ignore */ } }
+  }, 0);
+  const all = state.done.issues || [];
+  const q = $('d-text').value.trim().toLowerCase(), y = $('d-year').value, t = $('d-type').value, r = $('d-res').value;
+  const vis = all.filter((i) => {
+    const day = kstDate(i.resolved) || '';
+    if (y && !day.startsWith(y)) return false;
+    if (t && i.type !== t) return false;
+    if (r && i.resolution !== r) return false;
+    const hay = `${i.key} ${i.summary} ${i.memo || ''} ${(i.planned_versions || []).join(' ')} ${(i.fix_versions || []).join(' ')}`.toLowerCase();
+    return !q || hay.includes(q);
+  });
+  $('done-count').textContent = vis.length === all.length ? `${all.length}건` : `${vis.length} / ${all.length}건`;
+  const list = $('done-list');
+  if (!vis.length) { list.replaceChildren(el('div', { class: 'empty', text: all.length ? '조건에 맞는 완료 업무가 없습니다.' : '완료된 업무가 없습니다.' })); return; }
+  const groups = new Map();
+  for (const i of vis) { const m = (kstDate(i.resolved) || '날짜 없음').slice(0, 7); if (!groups.has(m)) groups.set(m, []); groups.get(m).push(i); }
+  const frag = document.createDocumentFragment();
+  for (const [m, items] of groups) {
+    const ul = el('ul', { class: 'done-rows' });
+    for (const i of items) {
+      const tc = TYPE_CLASS[(i.type || '').toLowerCase()] || '';
+      const vers = [...new Set([...(i.fix_versions || []), ...(i.planned_versions || [])])];
+      const fixed = /^(fixed|done|completed)$/i.test(i.resolution || '');
+      ul.append(el('li', { class: 'done-row', 'data-type': tc },
+        el('span', { class: 'd-date', text: (kstDate(i.resolved) || '').slice(5) }),
+        el('a', { class: 'key', href: safeUrl(i.url), target: '_blank', rel: 'noopener noreferrer', text: i.key }),
+        el('span', { class: 'badge type ' + tc, text: i.type || '' }),
+        el('span', { class: 'd-sum', title: i.summary || '', text: i.summary || '' }),
+        vers.length ? el('span', { class: 'badge ver', text: vers.join(', ') }) : null,
+        el('span', { class: 'badge ' + (fixed ? 'res-ok' : 'res-other'), text: i.resolution || i.status || '' }),
+        doneMemo(i)));
+    }
+    frag.append(el('section', { class: 'done-group' }, el('h3', {}, el('span', { text: m }), el('span', { class: 'n', text: `${items.length}건` })), ul));
+  }
+  list.replaceChildren(frag);
+}
+
+/* ---------- init ---------- */
+function init() {
+  for (const t of document.querySelectorAll('.tab')) t.addEventListener('click', () => {
+    location.hash = t.dataset.view === 'prs' ? `#prs/${state.month || todayKst().slice(0, 7)}` : '#board';
+  });
+  $('btn-refresh').addEventListener('click', refreshAll);
+  $('m-prev').addEventListener('click', () => setMonth(shiftMonth(state.month, -1), true));
+  $('m-next').addEventListener('click', () => setMonth(shiftMonth(state.month, 1), true));
+  $('m-today').addEventListener('click', () => setMonth(todayKst().slice(0, 7), true));
+  const setTopbarH = () => document.documentElement.style.setProperty('--topbar-h', document.querySelector('.topbar').offsetHeight + 'px');
+  setTopbarH(); window.addEventListener('resize', setTopbarH);
+  for (const id of ['f-text', 'f-server', 'f-progress', 'f-version']) $(id).addEventListener('input', () => state.boardLoaded && renderBoard());
+  $('f-reset').addEventListener('click', () => { $('f-text').value = ''; $('f-server').value = ''; $('f-progress').value = ''; $('f-version').value = ''; if (state.boardLoaded) renderBoard(); });
+  for (const id of ['d-text', 'd-year', 'd-type', 'd-res']) $(id).addEventListener('input', renderDone);
+  window.addEventListener('hashchange', onHash);
+  window.addEventListener('beforeunload', () => { for (const [key, d] of doneSaves) if (d.dirty && !d.inflight) { try { fetch(`/api/issues/${encodeURIComponent(key)}/meta`, { method: 'PUT', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ memo: d.issue.memo || '' }) }); } catch (_) { /* ignore */ } } });
+  window.addEventListener('beforeunload', () => { for (const c of state.cards.values()) if (c.dirty && !c.inflight) { try { fetch(`/api/issues/${encodeURIComponent(c.key)}/meta`, { method: 'PUT', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ memo: c.memo.value }) }); } catch (_) { /* ignore */ } } });
+  renderBoard();
+  onHash();
+  loadBoard();
+}
+init();
+})();
