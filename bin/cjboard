@@ -161,7 +161,9 @@ def cmd_status(a):
     print("cj-board  %s  version=%s  started=%s  auto-refresh=%s" % (
         base_url(a), h.get("version"), local(h.get("started_at")), ("%ds" % ar) if ar else "off"))
     print("data      %s" % h.get("data_dir"))
-    bad = False
+    bad = bool(h.get("state_error"))
+    if bad:
+        print("state     ERROR: %s" % h["state_error"][:300])
     for n in ("board", "prs", "done"):
         s = (h.get("sources") or {}).get(n) or {}
         err = s.get("error")

@@ -185,17 +185,15 @@ def get_done():
     if cache is None:
         refresh("done", "no-cache")
         cache = read_json(path, {"fetched_at": None, "issues": []})
-    with lock:
-        state = read_json(STATE_FILE, {})
-    if not isinstance(state, dict):
-        state = {}
+    state, state_err = read_state_for_view()
     issues = []
     for i in cache.get("issues", []):
         m = state.get(i["key"], {})
         issues.append(dict(i, server=m.get("server", ""), progress=m.get("progress", ""),
                            memo=m.get("memo", ""), meta_updated_at=m.get("updated_at")))
     err = last_error["done"]
-    return {"fetched_at": cache.get("fetched_at"), "source_ok": err is None, "error": err, "issues": issues}
+    return {"fetched_at": cache.get("fetched_at"), "source_ok": err is None, "error": err,
+            "state_error": state_err, "issues": issues}
 
 
 def refresh_board():
@@ -218,16 +216,13 @@ def get_board():
         cache = read_json(path, {"fetched_at": None, "issues": []})
     err = last_error["board"]
     ok = err is None
-    with lock:
-        state = read_json(STATE_FILE, {})
-    if not isinstance(state, dict):
-        state = {}
+    state, state_err = read_state_for_view()
     issues = []
     for i in cache.get("issues", []):
         m = state.get(i["key"], {})
         issues.append(dict(i, server=m.get("server", ""), progress=m.get("progress", ""),
                            memo=m.get("memo", ""), meta_updated_at=m.get("updated_at")))
-    return {"fetched_at": cache.get("fetched_at"), "source_ok": ok, "error": err,
+    return {"fetched_at": cache.get("fetched_at"), "source_ok": ok, "error": err, "state_error": state_err,
             "columns": COLUMNS, "issues": issues}
 
 
@@ -331,9 +326,10 @@ def cache_age(name):
 
 
 def auto_refresh_loop(interval):
-    stale = [n for n in ("board", "prs", "done") if cache_age(n) is None or cache_age(n) >= interval]
-    for n in stale:
-        refresh(n, "auto-start")
+    for n in ("board", "prs", "done"):
+        age = cache_age(n)  # checked right before each refresh: a manual refresh may have just run
+        if age is None or age >= interval:
+            refresh(n, "auto-start")
     while True:
         time.sleep(interval)
         for n in ("board", "prs", "done"):
@@ -368,7 +364,7 @@ def get_health():
         sources[n] = {"fetched_at": c.get("fetched_at") if isinstance(c, dict) else None,
                       "error": last_error[n], "refreshing": n in _inflight}
     return {"ok": True, "version": VERSION, "started_at": STARTED_AT, "auto_refresh": AUTO_REFRESH,
-            "data_dir": DATA, "sources": sources}
+            "data_dir": DATA, "state_error": read_state_for_view()[1], "sources": sources}
 
 
 # ---------- meta ----------
@@ -389,6 +385,47 @@ def read_state_strict():
         raise StateError("state.json is not a JSON object, refusing to overwrite")
     return st
 
+
+def read_state_for_view():
+    """(state, error): a corrupt state.json is reported (error message) instead of silently shown as empty."""
+    try:
+        with lock:
+            return read_state_strict(), None
+    except StateError as e:
+        return {}, str(e)
+
+
+# temp files of atomic_write(): ".<name>.<8 mkstemp chars>.tmp"
+TMP_RE = re.compile(r"^\.(state|jira|prs|done|state-\d{8})\.json\.[a-z0-9_]{8}\.tmp$")
+TMP_MIN_AGE = 60  # seconds; never touch a temp file another process may be writing right now
+
+
+def clean_stale_tmp():
+    """Remove temp files left by atomic_write() after a crash (data/, cache/, backups/)."""
+    os.makedirs(DATA, exist_ok=True)
+    removed = 0
+    with lock, open(STATE_LOCK, "a") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            for d in (DATA, CACHE, BACKUPS):
+                try:
+                    names = os.listdir(d)
+                except OSError:
+                    continue
+                for f in names:
+                    p = os.path.join(d, f)
+                    try:
+                        if TMP_RE.match(f) and os.path.isfile(p) and time.time() - os.path.getmtime(p) >= TMP_MIN_AGE:
+                            os.unlink(p)
+                            removed += 1
+                    except OSError:
+                        pass
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    if removed:
+        log("removed %d stale temp file(s) from %s" % (removed, DATA))
+
+
 def daily_backup(state):
     """On the first save of a day, keep a copy of the pre-save state; prune to the newest BACKUP_KEEP."""
     if not state:
@@ -405,6 +442,8 @@ def daily_backup(state):
 def save_meta(key, body):
     if not isinstance(body, dict):
         raise ValueError("body must be a JSON object")
+    if not body:
+        raise ValueError("no fields")
     unknown = set(body) - {"server", "progress", "memo", "append_memo"}
     if unknown:
         raise ValueError("unknown field(s): " + ", ".join(sorted(unknown)))
@@ -547,6 +586,9 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(500, {"error": str(e)})
         except (ValueError, UnicodeDecodeError) as e:
             return self.send_json(400, {"error": str(e)})
+        except OSError as e:  # disk full, read-only fs, ...
+            log("save %s FAILED: %s" % (key, e))
+            return self.send_json(500, {"error": "save failed: %s" % e})
 
     def do_POST(self):
         if not self.host_ok():
@@ -598,6 +640,7 @@ def main():
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         print("WARNING: bound to %s without authentication - anyone who can reach it can read/edit the board" % a.host, flush=True)
     os.makedirs(CACHE, exist_ok=True)
+    clean_stale_tmp()
     srv = ThreadingHTTPServer((a.host, a.port), H)
     print("CJ Work Board on http://%s:%d" % (a.host, a.port), flush=True)
     log("version=%s data_dir=%s auto_refresh=%s" % (VERSION, DATA, ("%ds" % AUTO_REFRESH) if AUTO_REFRESH else "off"))

@@ -17,7 +17,10 @@ make install        # build releases/<sha> from committed HEAD, link ~/.local/bi
 make up | down | restart | ps | logs [N=200 FOLLOW=0] | status | info | uninstall [PURGE=1]
 ```
 Or from the toolbox root: `make -C ~/workspace/skill up P=jira-board`. The daemon runs `deploy/supervised.sh`
-(0.0.0.0:`CJBOARD_PORT`=8790, auto-refresh 3600 s); override at install time, e.g. `make install CJBOARD_PORT=8799`.
+(0.0.0.0:`CJBOARD_PORT`=8790, auto-refresh 3600 s); override at install time, e.g. `make install CJBOARD_PORT=8799`
+(also `CJBOARD_HOST`, `CJBOARD_AUTO_REFRESH`, `CJBOARD_ALLOW_HOSTS`; default allow-hosts = this host's IPv4s + short
+hostname + localhost). The values are saved to `~/.config/toolbox/jira-board.env` and reused by later installs/updates.
+`install`/`up`/`restart` refuse if the port is held by another process (e.g. the legacy cj-board).
 - data: `~/.local/share/toolbox/jira-board/data/` (`state.json`, `cache/`, `backups/state-YYYYMMDD.json`, newest 14 kept).
   First `make install` copies `./data` there if the target has no `state.json` (never overwrites; `make migrate-data`
   does only this step). **Cutover:** stop `cj-board` (systemd) before the first install, or the copy goes stale.
