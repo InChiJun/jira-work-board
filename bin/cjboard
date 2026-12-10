@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""cjboard - CLI for the CJ Work Board (JIRA kanban, PR queue, completed work, per-issue memos).
+
+Talks to the running board server over HTTP (stdlib only). Read commands refresh the source first
+unless the data is younger than --max-age seconds (default 120) or --no-refresh is given.
+Writes go through `set` and only touch the board's local meta (server/progress/memo); JIRA is never modified.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+DEFAULT_URL = "http://127.0.0.1:8790"
+COLUMNS = ["OPEN", "CONFIRMED", "ANALYSIS", "DEVELOP", "HANDOVER"]
+PROGRESS = {"analysis_impl": "분석/구현", "pr_review": "PR 리뷰", "ci_test": "CI 테스트중", "": "-"}
+KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
+REFRESH_TIMEOUT = 300
+
+
+class Fail(Exception):
+    pass
+
+
+# ---------- http ----------
+def base_url(a):
+    return (a.url or os.environ.get("CJBOARD_URL") or DEFAULT_URL).rstrip("/")
+
+
+def call(a, method, path, body=None, timeout=30):
+    url = base_url(a) + path
+    data = None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = Request(url, data=data, method=method, headers=headers)  # Host header follows the URL
+    try:
+        with urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode("utf-8")).get("error")
+        except Exception:  # noqa: BLE001
+            msg = e.reason
+        raise Fail("%s %s -> HTTP %d: %s" % (method, path, e.code, msg))
+    except (URLError, OSError) as e:
+        root = os.environ.get("TOOLBOX_ROOT", "~/workspace/skill")
+        raise Fail("cannot reach the board at %s (%s).\n"
+                   "  start it: make -C %s up P=jira-board   check: cjboard status"
+                   % (base_url(a), getattr(e, "reason", e), root))
+
+
+# ---------- helpers ----------
+def parse_ts(s):
+    """ISO-8601 (2026-12-10T12:00:00+09:00 or JIRA's ...+0900 / .000+0900) -> aware datetime, or None."""
+    if not s:
+        return None
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$", s)
+    if not m:
+        return None
+    dt = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")
+    tz = m.group(2)
+    if not tz:
+        return dt.astimezone()
+    if tz == "Z":
+        return dt.replace(tzinfo=timezone.utc)
+    sign = 1 if tz[0] == "+" else -1
+    tz = tz[1:].replace(":", "")
+    return dt.replace(tzinfo=timezone(sign * timedelta(hours=int(tz[:2]), minutes=int(tz[2:]))))
+
+
+def age_s(ts):
+    dt = parse_ts(ts)
+    return None if dt is None else (datetime.now(timezone.utc) - dt).total_seconds()
+
+
+def fmt_age(sec):
+    if sec is None:
+        return "never"
+    sec = int(max(0, sec))
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if sec >= n:
+            return "%d%s ago" % (sec // n, unit)
+    return "%ds ago" % sec
+
+
+def local(ts, fmt="%Y-%m-%d %H:%M"):
+    dt = parse_ts(ts)
+    return dt.astimezone().strftime(fmt) if dt else "-"
+
+
+def width(s):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def pad(s, n):
+    s = s or ""
+    return s + " " * max(0, n - width(s))
+
+
+def clip(s, n):
+    s = (s or "").replace("\n", " ")
+    if width(s) <= n:
+        return s
+    out, w = "", 0
+    for c in s:
+        w += width(c)
+        if w > n - 1:
+            break
+        out += c
+    return out + "…"
+
+
+def note(msg):
+    print("cjboard: " + msg, file=sys.stderr, flush=True)
+
+
+def ensure_fresh(a, source):
+    """Refresh `source` unless it is younger than --max-age (or --no-refresh). One stderr line either way."""
+    if a.no_refresh:
+        note("%s: using cached data (--no-refresh)" % source)
+        return
+    try:
+        h = call(a, "GET", "/api/health")
+        src = (h.get("sources") or {}).get(source) or {}
+        age = age_s(src.get("fetched_at"))
+        if age is not None and age < a.max_age and not src.get("error"):
+            note("%s fresh (%s), no refresh" % (source, fmt_age(age)))
+            return
+    except Fail:
+        pass  # older server without /api/health: just refresh
+    t0 = time.time()
+    r = call(a, "POST", "/api/refresh", {"what": source}, timeout=REFRESH_TIMEOUT).get(source) or {}
+    if r.get("ok"):
+        note("%s refreshed (%.1fs, %s items)" % (source, time.time() - t0, r.get("count")))
+    else:
+        note("%s refresh FAILED, showing cached data: %s" % (source, r.get("error")))
+
+
+def dump(obj):
+    print(json.dumps(obj, ensure_ascii=False, indent=1))
+
+
+def meta_line(i):
+    return "%s %s" % (pad(i.get("server") or "-", 6), pad(PROGRESS.get(i.get("progress") or "", i.get("progress")), 11))
+
+
+# ---------- commands ----------
+def cmd_status(a):
+    h = call(a, "GET", "/api/health")
+    if a.json:
+        return dump(h)
+    ar = h.get("auto_refresh") or 0
+    print("cj-board  %s  version=%s  started=%s  auto-refresh=%s" % (
+        base_url(a), h.get("version"), local(h.get("started_at")), ("%ds" % ar) if ar else "off"))
+    print("data      %s" % h.get("data_dir"))
+    bad = False
+    for n in ("board", "prs", "done"):
+        s = (h.get("sources") or {}).get(n) or {}
+        err = s.get("error")
+        bad = bad or bool(err)
+        print("%-9s %-16s %-10s %s%s" % (n, local(s.get("fetched_at")), fmt_age(age_s(s.get("fetched_at"))),
+                                         "ERROR: " + err[:200] if err else "ok",
+                                         " (refreshing)" if s.get("refreshing") else ""))
+    return 1 if bad else 0
+
+
+def cmd_refresh(a):
+    t0 = time.time()
+    r = call(a, "POST", "/api/refresh", {"what": a.what}, timeout=REFRESH_TIMEOUT)
+    if a.json:
+        dump(r)
+    rc = 0
+    for n in ("board", "prs", "done"):
+        if a.what not in ("all", n):
+            continue
+        x = r.get(n) or {}
+        if not x.get("ok"):
+            rc = 1
+        if not a.json:
+            print("%-6s %s  count=%s%s" % (n, "ok" if x.get("ok") else "FAILED", x.get("count"),
+                                           "  error=" + str(x.get("error"))[:200] if x.get("error") else ""))
+    if not a.json:
+        print("(%.1fs)" % (time.time() - t0))
+    return rc
+
+
+def cmd_board(a):
+    ensure_fresh(a, "board")
+    b = call(a, "GET", "/api/board")
+    issues = b.get("issues", [])
+    if a.column:
+        issues = [i for i in issues if i.get("column") == a.column.upper()]
+    if a.version:
+        v = a.version.lower()
+        issues = [i for i in issues if any(v in p.lower() for p in i.get("planned_versions") or [])]
+    if a.json:
+        b["issues"] = issues
+        return dump(b)
+    if b.get("error"):
+        print("! source error: %s" % b["error"][:200])
+    print("board fetched %s (%s), %d issues" % (local(b.get("fetched_at")), fmt_age(age_s(b.get("fetched_at"))),
+                                                len(issues)))
+    for col in b.get("columns") or COLUMNS:
+        rows = [i for i in issues if i.get("column") == col]
+        if not rows:
+            continue
+        print("\n[%s] %d" % (col, len(rows)))
+        for i in rows:
+            ver = ",".join(i.get("planned_versions") or []) or "-"
+            print("  %-11s %-8s %s %s %s" % (i["key"], clip(i.get("status"), 8), meta_line(i), pad(clip(ver, 10), 10),
+                                            clip(i.get("summary"), 70)))
+            if i.get("memo"):
+                print("  %11s memo: %s" % ("", clip(i["memo"], 90)))
+    return 0
+
+
+def find_issue(a, key):
+    ensure_fresh(a, "board")
+    for i in call(a, "GET", "/api/board").get("issues", []):
+        if i["key"] == key:
+            return i, "board"
+    ensure_fresh(a, "done")
+    for i in call(a, "GET", "/api/done").get("issues", []):
+        if i["key"] == key:
+            return i, "done"
+    return None, None
+
+
+def cmd_issue(a):
+    key = a.key.upper()
+    i, where = find_issue(a, key)
+    if i is None:
+        raise Fail("%s not found on the board (open issues) or in completed work" % key)
+    if a.json:
+        return dump(dict(i, found_in=where))
+    rows = [("key", i["key"]), ("summary", i.get("summary")), ("url", i.get("url")),
+            ("status", "%s%s" % (i.get("status"), (" / " + i["column"]) if i.get("column") else "")),
+            ("found in", "보드(진행중)" if where == "board" else "완료"),
+            ("type", "%s, %s" % (i.get("type"), i.get("priority"))),
+            ("planned", ", ".join(i.get("planned_versions") or []) or "-")]
+    if where == "done":
+        rows += [("resolution", "%s (%s)" % (i.get("resolution"), local(i.get("resolved"), "%Y-%m-%d"))),
+                 ("fix ver", ", ".join(i.get("fix_versions") or []) or "-")]
+    else:
+        rows.append(("updated", local(i.get("updated"))))
+    rows += [("서버", i.get("server") or "-"),
+             ("진행상태", PROGRESS.get(i.get("progress") or "", i.get("progress"))),
+             ("meta at", local(i.get("meta_updated_at")) if i.get("meta_updated_at") else "-")]
+    for k, v in rows:
+        print("%s %s" % (pad(k, 10), v))
+    print("메모:" if i.get("memo") else "메모: -")
+    for line in (i.get("memo") or "").splitlines():
+        print("  " + line)
+    return 0
+
+
+def cmd_done(a):
+    ensure_fresh(a, "done")
+    d = call(a, "GET", "/api/done")
+    issues = d.get("issues", [])
+    if a.year:
+        issues = [i for i in issues if (i.get("resolved") or "").startswith(str(a.year))]
+    if a.json:
+        d["issues"] = issues
+        return dump(d)
+    if d.get("error"):
+        print("! source error: %s" % d["error"][:200])
+    print("done fetched %s (%s), %d issues" % (local(d.get("fetched_at")), fmt_age(age_s(d.get("fetched_at"))),
+                                               len(issues)))
+    for i in issues:
+        print("  %s  %-11s %s %s %s" % (local(i.get("resolved"), "%Y-%m-%d"), i["key"], pad(clip(i.get("type"), 12), 12),
+                                       pad(clip(i.get("resolution"), 10), 10), clip(i.get("summary"), 70)))
+    return 0
+
+
+def cmd_prs(a):
+    ensure_fresh(a, "prs")
+    p = call(a, "GET", "/api/prs")
+    if a.json:
+        return dump(p)
+    if p.get("error"):
+        print("! source error: %s" % p["error"][:200])
+    print("prs fetched %s (%s)" % (local(p.get("fetched_at")), fmt_age(age_s(p.get("fetched_at")))))
+    for title, k in (("리뷰해야 할 PR (review requested)", "to_review"), ("내 PR (authored)", "my_prs")):
+        rows = sorted(p.get(k, []), key=lambda x: x.get("updated_at") or "", reverse=True)
+        print("\n%s: %d" % (title, len(rows)))
+        for r in rows:
+            ref = "%s#%s" % ((r.get("repo") or "").split("/")[-1], r.get("number"))
+            print("  %-28s %-8s %-17s %-11s %s%s" % (
+                clip(ref, 28), r.get("ci") or "-", r.get("review_decision") or "-", r.get("jira_key") or "-",
+                "[draft] " if r.get("draft") else "", clip(r.get("title"), 70)))
+            if a.urls:
+                print("  %28s %s" % ("", r.get("url")))
+    return 0
+
+
+def cmd_set(a):
+    key = a.key.upper()
+    if not KEY_RE.match(key):
+        raise Fail("invalid issue key: %s" % a.key)
+    body = {}
+    if a.server is not None:
+        body["server"] = "" if a.server.lower() in ("none", "-") else a.server
+    if a.progress is not None:
+        body["progress"] = "" if a.progress == "none" else a.progress
+    if a.memo is not None:
+        body["memo"] = a.memo
+    elif a.memo_file is not None:
+        with (sys.stdin if a.memo_file == "-" else open(a.memo_file, encoding="utf-8")) as f:
+            body["memo"] = f.read().rstrip("\n")
+    elif a.append_memo is not None:
+        body["append_memo"] = a.append_memo
+    if not body:
+        raise Fail("nothing to set: give --server, --progress, --memo/--memo-file or --append-memo")
+    m = call(a, "PUT", "/api/issues/%s/meta" % key, body)
+    if a.json:
+        return dump(m)
+    print("%s saved  서버=%s  진행상태=%s  at %s" % (key, m.get("server") or "-",
+                                                PROGRESS.get(m.get("progress") or "", m.get("progress")),
+                                                local(m.get("updated_at"))))
+    if m.get("memo"):
+        print("메모:")
+        for line in m["memo"].splitlines():
+            print("  " + line)
+    return 0
+
+
+def main(argv=None):
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--url", help="board base URL (env CJBOARD_URL, default %s)" % DEFAULT_URL)
+    common.add_argument("--json", action="store_true", help="print the API JSON")
+    reads = argparse.ArgumentParser(add_help=False)
+    reads.add_argument("--no-refresh", action="store_true", help="use cached data, do not refresh first")
+    reads.add_argument("--max-age", type=int, default=120, metavar="SEC",
+                       help="skip the refresh if data is younger than SEC (default 120)")
+
+    ap = argparse.ArgumentParser(prog="cjboard", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog="examples:\n  cjboard status\n  cjboard board --column DEVELOP\n"
+                                        "  cjboard issue CBRD-26000\n  cjboard set CBRD-26000 --server ssh2 "
+                                        "--progress pr_review --append-memo 'PR #1234 opened'")
+    sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
+    sub.required = True
+    s = sub.add_parser("status", parents=[common], help="server health and per-source freshness/errors")
+    s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("refresh", parents=[common], help="re-fetch from JIRA/GitHub now (= the 업데이트 button)")
+    s.add_argument("what", nargs="?", default="all", choices=["all", "board", "prs", "done"])
+    s.set_defaults(fn=cmd_refresh)
+    s = sub.add_parser("board", parents=[common, reads], help="open JIRA issues by kanban column, with meta")
+    s.add_argument("--column", choices=COLUMNS + [c.lower() for c in COLUMNS])
+    s.add_argument("--version", help="planned version filter (case-insensitive substring)")
+    s.set_defaults(fn=cmd_board)
+    s = sub.add_parser("issue", parents=[common, reads], help="one issue (board first, then completed) incl. full memo")
+    s.add_argument("key")
+    s.set_defaults(fn=cmd_issue)
+    s = sub.add_parser("done", parents=[common, reads], help="completed/resolved issues assigned to me")
+    s.add_argument("--year", type=int)
+    s.set_defaults(fn=cmd_done)
+    s = sub.add_parser("prs", parents=[common, reads], help="open PRs: review requested from me / authored by me")
+    s.add_argument("--urls", action="store_true", help="also print PR URLs")
+    s.set_defaults(fn=cmd_prs)
+    s = sub.add_parser("set", parents=[common], help="set local meta of an issue (server/progress/memo); JIRA untouched")
+    s.add_argument("key")
+    s.add_argument("--server", help="e.g. ssh1..ssh4, free text <=32 chars; 'none' clears")
+    s.add_argument("--progress", choices=["analysis_impl", "pr_review", "ci_test", "none"])
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--memo", help="replace the memo ('' clears)")
+    g.add_argument("--memo-file", metavar="PATH", help="replace the memo with a file's content ('-' = stdin)")
+    g.add_argument("--append-memo", metavar="TEXT", help="append TEXT as a new line (atomic on the server)")
+    s.set_defaults(fn=cmd_set)
+
+    a = ap.parse_args(argv)
+    try:
+        return a.fn(a) or 0
+    except Fail as e:
+        print("cjboard: error: %s" % e, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

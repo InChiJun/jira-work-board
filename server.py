@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """CJ Work Board backend (stdlib only). Read-only toward JIRA and GitHub."""
 import argparse
+import fcntl
 import json
 import mimetypes
 import os
 import re
 import subprocess
+import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -14,9 +17,20 @@ from urllib.parse import urlparse, parse_qs
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(BASE, "static")
-DATA = os.path.join(BASE, "data")
-CACHE = os.path.join(DATA, "cache")
-STATE_FILE = os.path.join(DATA, "state.json")
+DATA = CACHE = STATE_FILE = STATE_LOCK = BACKUPS = None  # set by set_data_dir()
+BACKUP_KEEP = 14
+
+
+def set_data_dir(path):
+    global DATA, CACHE, STATE_FILE, STATE_LOCK, BACKUPS
+    DATA = os.path.abspath(path)
+    CACHE = os.path.join(DATA, "cache")
+    STATE_FILE = os.path.join(DATA, "state.json")
+    STATE_LOCK = os.path.join(DATA, ".state.lock")
+    BACKUPS = os.path.join(DATA, "backups")
+
+
+set_data_dir(os.environ.get("CJBOARD_DATA_DIR") or os.path.join(BASE, "data"))
 
 JQL = ('project in (CBRD, "CUBRID Manuals", "CUBRID APIs") AND status in '
        '(Open, Confirmed, Analysis, Develop, Handover, "To Do") AND assignee = chijun '
@@ -47,6 +61,9 @@ PR_QUERIES = {"to_review": "is:pr is:open review-requested:InChiJun org:CUBRID",
 lock = threading.RLock()
 last_error = {"board": None, "prs": None, "done": None}  # last refresh failure per source; cleared on success
 ALLOWED_HOSTS = {"localhost", "127.0.0.1"}
+CACHE_FILES = {"board": "jira.json", "prs": "prs.json", "done": "done.json"}
+STARTED_AT = None
+AUTO_REFRESH = 0
 
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):  # py3.6 compatible
@@ -57,14 +74,33 @@ def now():
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def log(msg):
+    print("%s %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+
+
 def atomic_write(path, obj):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    """tmp file in the same dir + fsync + rename + fsync(dir): the file is either old or new, never partial."""
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix="." + os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    dfd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 
 
 def read_json(path, default):
@@ -147,7 +183,7 @@ def get_done():
     path = os.path.join(CACHE, "done.json")
     cache = read_json(path, None)
     if cache is None:
-        refresh_done()
+        refresh("done", "no-cache")
         cache = read_json(path, {"fetched_at": None, "issues": []})
     with lock:
         state = read_json(STATE_FILE, {})
@@ -178,7 +214,7 @@ def get_board():
     path = os.path.join(CACHE, "jira.json")
     cache = read_json(path, None)
     if cache is None:
-        refresh_board()
+        refresh("board", "no-cache")
         cache = read_json(path, {"fetched_at": None, "issues": []})
     err = last_error["board"]
     ok = err is None
@@ -244,13 +280,95 @@ def get_prs(month):
     path = os.path.join(CACHE, "prs.json")
     cache = read_json(path, None)
     if cache is None:
-        refresh_prs()
+        refresh("prs", "no-cache")
         cache = read_json(path, {})
     err = last_error["prs"]
     ok = err is None
     return {"fetched_at": cache.get("fetched_at"), "source": "gh", "source_ok": ok, "error": err,
             "pr_dashboard_url": PR_DASH % month,
             "to_review": cache.get("to_review", []), "my_prs": cache.get("my_prs", [])}
+
+
+# ---------- refresh coordination ----------
+REFRESHERS = {"board": refresh_board, "prs": refresh_prs, "done": refresh_done}
+_inflight = {}  # source -> {"done": Event, "result": dict}
+_inflight_lock = threading.Lock()
+
+
+def refresh(name, why):
+    """Refresh one source. If a refresh of that source is already running (UI button, CLI, auto thread),
+    wait for it and return its result instead of starting a duplicate fetch."""
+    with _inflight_lock:
+        job = _inflight.get(name)
+        leader = job is None
+        if leader:
+            job = _inflight[name] = {"done": threading.Event(), "result": None}
+    if not leader:
+        job["done"].wait()
+        log("refresh %s (%s): joined in-flight refresh" % (name, why))
+        return job["result"]
+    t0 = time.time()
+    try:
+        job["result"] = REFRESHERS[name]()
+    except Exception as e:  # noqa: BLE001  (refreshers already catch; belt and braces)
+        job["result"] = {"ok": False, "error": str(e), "count": None}
+    finally:
+        with _inflight_lock:
+            _inflight.pop(name, None)
+        job["done"].set()
+    r = job["result"]
+    log("refresh %s (%s): %s count=%s in %.1fs%s" % (
+        name, why, "ok" if r["ok"] else "FAILED", r["count"], time.time() - t0,
+        "" if r["ok"] else " error=" + (r["error"] or "")[:200]))
+    return r
+
+
+def cache_age(name):
+    try:
+        return time.time() - os.path.getmtime(os.path.join(CACHE, CACHE_FILES[name]))
+    except OSError:
+        return None
+
+
+def auto_refresh_loop(interval):
+    stale = [n for n in ("board", "prs", "done") if cache_age(n) is None or cache_age(n) >= interval]
+    for n in stale:
+        refresh(n, "auto-start")
+    while True:
+        time.sleep(interval)
+        for n in ("board", "prs", "done"):
+            refresh(n, "auto")
+
+
+def read_version():
+    try:
+        with open(os.path.join(BASE, "VERSION"), encoding="utf-8") as f:
+            v = f.read().strip()
+        if v:
+            return v
+    except OSError:
+        pass
+    try:
+        p = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=BASE, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, universal_newlines=True, timeout=5, stdin=subprocess.DEVNULL)
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+VERSION = None
+
+
+def get_health():
+    sources = {}
+    for n, fn in CACHE_FILES.items():
+        c = read_json(os.path.join(CACHE, fn), None)
+        sources[n] = {"fetched_at": c.get("fetched_at") if isinstance(c, dict) else None,
+                      "error": last_error[n], "refreshing": n in _inflight}
+    return {"ok": True, "version": VERSION, "started_at": STARTED_AT, "auto_refresh": AUTO_REFRESH,
+            "data_dir": DATA, "sources": sources}
 
 
 # ---------- meta ----------
@@ -271,13 +389,28 @@ def read_state_strict():
         raise StateError("state.json is not a JSON object, refusing to overwrite")
     return st
 
+def daily_backup(state):
+    """On the first save of a day, keep a copy of the pre-save state; prune to the newest BACKUP_KEEP."""
+    if not state:
+        return
+    path = os.path.join(BACKUPS, "state-%s.json" % datetime.now().strftime("%Y%m%d"))
+    if os.path.exists(path):
+        return
+    atomic_write(path, state)
+    old = sorted(f for f in os.listdir(BACKUPS) if re.match(r"^state-\d{8}\.json$", f))
+    for f in old[:-BACKUP_KEEP]:
+        os.unlink(os.path.join(BACKUPS, f))
+
+
 def save_meta(key, body):
     if not isinstance(body, dict):
         raise ValueError("body must be a JSON object")
-    unknown = set(body) - {"server", "progress", "memo"}
+    unknown = set(body) - {"server", "progress", "memo", "append_memo"}
     if unknown:
         raise ValueError("unknown field(s): " + ", ".join(sorted(unknown)))
-    for f in ("server", "progress", "memo"):
+    if "memo" in body and "append_memo" in body:
+        raise ValueError("use memo or append_memo, not both")
+    for f in ("server", "progress", "memo", "append_memo"):
         if f in body and not isinstance(body[f], str):
             raise ValueError(f + " must be a string")
     if "server" in body and len(body["server"]) > 32:
@@ -286,13 +419,25 @@ def save_meta(key, body):
         raise ValueError("invalid progress")
     if "memo" in body and len(body["memo"]) > 4000:
         raise ValueError("memo too long (max 4000)")
-    with lock:
-        state = read_state_strict()
-        m = state.get(key, {"server": "", "progress": "", "memo": ""})
-        m.update({k: body[k] for k in body})
-        m["updated_at"] = now()
-        state[key] = m
-        atomic_write(STATE_FILE, state)
+    os.makedirs(DATA, exist_ok=True)
+    # thread lock for this process + flock for other processes sharing the data dir
+    with lock, open(STATE_LOCK, "a") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            state = read_state_strict()
+            daily_backup(state)
+            m = dict(state.get(key, {"server": "", "progress": "", "memo": ""}))
+            m.update({k: body[k] for k in body if k != "append_memo"})
+            if "append_memo" in body:
+                cur = m.get("memo", "")
+                m["memo"] = (cur.rstrip("\n") + "\n" + body["append_memo"]) if cur.strip() else body["append_memo"]
+                if len(m["memo"]) > 4000:
+                    raise ValueError("memo too long after append (max 4000)")
+            m["updated_at"] = now()
+            state[key] = m
+            atomic_write(STATE_FILE, state)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
     return m
 
 
@@ -301,7 +446,17 @@ class H(BaseHTTPRequestHandler):
     server_version = "CJBoard/1"
 
     def log_message(self, fmt, *a):
-        pass
+        log("%s %s" % (self.address_string(), fmt % a))
+
+    def log_request(self, code="-", size="-"):
+        # quiet: skip successful GET/HEAD (static files, polling); keep writes and errors
+        try:
+            ok = int(code) < 400
+        except (TypeError, ValueError):
+            ok = False
+        if ok and self.command in ("GET", "HEAD"):
+            return
+        self.log_message('"%s" %s', self.requestline, code)
 
     def send_json(self, code, obj):
         b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -352,6 +507,8 @@ class H(BaseHTTPRequestHandler):
             return
         u = urlparse(self.path)
         p = u.path
+        if p == "/api/health":
+            return self.send_json(200, get_health())
         if p == "/api/board":
             return self.send_json(200, get_board())
         if p == "/api/done":
@@ -404,12 +561,10 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": "what must be all|board|prs|done"})
         res = {}
         threads = []
-        if what in ("all", "board"):
-            threads.append(threading.Thread(target=lambda: res.__setitem__("board", refresh_board())))
-        if what in ("all", "prs"):
-            threads.append(threading.Thread(target=lambda: res.__setitem__("prs", refresh_prs())))
-        if what in ("all", "done"):
-            threads.append(threading.Thread(target=lambda: res.__setitem__("done", refresh_done())))
+        for name in ("board", "prs", "done"):
+            if what in ("all", name):
+                threads.append(threading.Thread(
+                    target=lambda n=name: res.__setitem__(n, refresh(n, "manual"))))
         for t in threads:
             t.start()
         for t in threads:
@@ -426,7 +581,17 @@ def main():
     ap.add_argument("--port", type=int, default=8790)
     ap.add_argument("--allow-host", action="append", default=[],
                     help="extra Host header names accepted (e.g. this server's IP/hostname when using --host 0.0.0.0)")
+    ap.add_argument("--data-dir", default=DATA,
+                    help="state.json/cache/backups location (env CJBOARD_DATA_DIR; default <repo>/data)")
+    ap.add_argument("--auto-refresh", type=int, metavar="SECONDS",
+                    default=int(os.environ.get("CJBOARD_AUTO_REFRESH") or 0),
+                    help="refresh board/prs/done every SECONDS in the background (env CJBOARD_AUTO_REFRESH; 0=off)")
     a = ap.parse_args()
+    global STARTED_AT, AUTO_REFRESH, VERSION
+    set_data_dir(a.data_dir)
+    AUTO_REFRESH = max(0, a.auto_refresh)
+    STARTED_AT = now()
+    VERSION = read_version()
     ALLOWED_HOSTS.update(h.lower() for h in a.allow_host)
     if a.host not in ("0.0.0.0", "::"):
         ALLOWED_HOSTS.add(a.host.lower())
@@ -435,6 +600,9 @@ def main():
     os.makedirs(CACHE, exist_ok=True)
     srv = ThreadingHTTPServer((a.host, a.port), H)
     print("CJ Work Board on http://%s:%d" % (a.host, a.port), flush=True)
+    log("version=%s data_dir=%s auto_refresh=%s" % (VERSION, DATA, ("%ds" % AUTO_REFRESH) if AUTO_REFRESH else "off"))
+    if AUTO_REFRESH:
+        threading.Thread(target=auto_refresh_loop, args=(AUTO_REFRESH,), name="auto-refresh", daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
