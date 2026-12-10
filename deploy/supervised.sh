@@ -9,7 +9,7 @@
 set -euo pipefail
 : "${HOME:=$(getent passwd "$(id -un)" | cut -d: -f6)}"
 export HOME
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin${PATH:+:$PATH}"
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin${PATH:+:$PATH}"
 if [ -f "$HOME/.config/cj-secrets.env" ]; then set -a; . "$HOME/.config/cj-secrets.env"; set +a; fi
 REL="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 DATA_DIR="${CJBOARD_DATA_DIR:-${TOOLBOX_SHARE:-$HOME/.local/share/toolbox}/jira-board/data}"
