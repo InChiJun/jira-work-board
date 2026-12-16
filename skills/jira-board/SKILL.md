@@ -29,7 +29,7 @@ cjboard refresh [all|board|prs|done]          # force a re-fetch now
 cjboard board [--column DEVELOP] [--version 11.4]   # open issues by column (+ server/progress/memo preview)
 cjboard issue CBRD-26000                      # one issue, full memo (board, else completed)
 cjboard done [--year 2026]                    # completed/resolved issues
-cjboard prs [--urls]                          # review-requested PRs / my open PRs / merged PRs of board issues
+cjboard prs [--urls]                          # review-requested PRs / my open PRs / merged PRs of board and completed issues
 cjboard set CBRD-26000 --server ssh2 --progress pr_review   # progress: analysis_impl|pr_review|ci_test|none
 cjboard set CBRD-26000 --append-memo "PR #6123 올림, CI 대기"
 cjboard set CBRD-26000 --memo-file notes.md   # replace memo ('-' = stdin); --memo "" clears; --server none clears

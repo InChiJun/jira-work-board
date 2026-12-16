@@ -292,7 +292,7 @@ def cmd_prs(a):
         print("! source error: %s" % p["error"][:200])
     print("prs fetched %s (%s)" % (local(p.get("fetched_at")), fmt_age(age_s(p.get("fetched_at")))))
     for title, k in (("리뷰해야 할 PR (review requested)", "to_review"), ("내 PR (authored)", "my_prs"),
-                     ("보드 이슈의 merge된 PR", "merged")):
+                     ("보드/완료 이슈의 merge된 PR", "merged")):
         rows = sorted(p.get(k, []), key=lambda x: x.get("updated_at") or "", reverse=True)
         print("\n%s: %d" % (title, len(rows)))
         for r in rows:

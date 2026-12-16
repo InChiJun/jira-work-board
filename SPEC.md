@@ -30,7 +30,7 @@ jira-board/
    So: implement source `"gh"` (works now) as the default, via `gh api graphql` (gh is authenticated):
    - "to_review": `is:pr is:open review-requested:InChiJun org:CUBRID`
    - "my_prs": `is:pr is:open author:InChiJun org:CUBRID`
-   - "merged": per board issue key, `is:pr is:merged org:CUBRID "<KEY>" in:title` (exact key re-checked in the title), so a card keeps its PR link after merge
+   - "merged": per board and completed-work issue key, `is:pr is:merged org:CUBRID "<KEY>" in:title` (exact key re-checked in the title), so a card keeps its PR link after merge
    Per PR fields: number, title, url, repository nameWithOwner, author login, createdAt, updatedAt, isDraft,
    reviewDecision, reviewRequests (logins/team names), latest commit statusCheckRollup.state (SUCCESS/FAILURE/PENDING/ERROR/null),
    and the CBRD key parsed from the title (`CBRD-\d+`, may be null). One graphql search call per list (first: 100).

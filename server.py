@@ -285,8 +285,9 @@ def refresh_prs():
         c = {"fetched_at": now()}
         for name, q in PR_QUERIES.items():
             c[name] = fetch_pr_list(q)
-        board_keys = [i["key"] for i in read_json(os.path.join(CACHE, "jira.json"), {}).get("issues", [])]
-        c["merged"] = fetch_merged_for_keys(board_keys)
+        keys = [i["key"] for f in ("jira.json", "done.json")
+                for i in read_json(os.path.join(CACHE, f), {}).get("issues", [])]
+        c["merged"] = fetch_merged_for_keys(keys)
         with lock:
             atomic_write(path, c)
         last_error["prs"] = None

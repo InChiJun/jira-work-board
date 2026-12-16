@@ -317,6 +317,7 @@ async function loadPrs() {
   } catch (e) { state.prsErr = e.message; setBanner('prs', 'PR 로드 실패: ' + e.message, 'err'); }
   indexPrs(); renderCalendar(); renderLists(); renderFetched();
   if (state.board) renderBoard();
+  if (state.doneLoaded) renderDone();
 }
 
 function prChip(pr, kind) { return chipFor(pr, kind); }
@@ -528,6 +529,7 @@ function renderDone() {
         el('span', { class: 'd-sum', title: i.summary || '', text: i.summary || '' }),
         vers.length ? el('span', { class: 'badge ver', text: vers.join(', ') }) : null,
         el('span', { class: 'badge ' + (fixed ? 'res-ok' : 'res-other'), text: i.resolution || i.status || '' }),
+        ...(state.prsByKey.get(i.key) || []).map(({ pr, kind }) => chipFor(pr, kind)),
         doneMemo(i)));
     }
     frag.append(el('section', { class: 'done-group' }, el('h3', {}, el('span', { text: m }), el('span', { class: 'n', text: `${items.length}건` })), ul));
