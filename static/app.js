@@ -151,6 +151,12 @@ function paintSteps(c) {
   });
 }
 function chipFor(pr, kind) {
+  if (kind === 'merged') {
+    return el('a', { class: 'chip kind-merged', href: safeUrl(pr.url), target: '_blank', rel: 'noopener noreferrer',
+      title: `${pr.title}\n${pr.repo}#${pr.number} · ${pr.author || ''} · Merged ${kstDate(pr.merged_at) || ''}` },
+    el('span', { class: 'm', 'aria-hidden': 'true', text: '✓' }), el('span', { class: 'sr', text: 'Merged' }),
+    el('span', { class: 't', text: `${repoShort(pr.repo)} #${pr.number}` }));
+  }
   return el('a', { class: `chip kind-${kind}${pr.draft ? ' draft' : ''}`, href: safeUrl(pr.url), target: '_blank', rel: 'noopener noreferrer',
     title: `${pr.title}\n${pr.repo}#${pr.number} · ${pr.author || ''}${pr.draft ? ' · Draft' : ''} · CI ${CI_LABEL[pr.ci] || CI_LABEL.null}` },
   el('i', { class: `dot ci-${pr.ci || 'null'}` }), el('span', { class: 'sr', text: 'CI ' + (CI_LABEL[pr.ci] || CI_LABEL.null) }),
@@ -290,9 +296,12 @@ const shiftMonth = (m, d) => { const [y, mo] = m.split('-').map(Number); const t
 function indexPrs() {
   state.prsByKey = new Map();
   if (!state.prs) return;
-  for (const [list, kind] of [[state.prs.to_review, 'review'], [state.prs.my_prs, 'mine']]) {
+  const seen = new Set();
+  for (const [list, kind] of [[state.prs.to_review, 'review'], [state.prs.my_prs, 'mine'], [state.prs.merged, 'merged']]) {
     for (const pr of list || []) {
       if (!pr.jira_key) continue;
+      const id = `${pr.jira_key} ${pr.repo}#${pr.number}`;
+      if (seen.has(id)) continue; seen.add(id);
       if (!state.prsByKey.has(pr.jira_key)) state.prsByKey.set(pr.jira_key, []);
       state.prsByKey.get(pr.jira_key).push({ pr, kind });
     }

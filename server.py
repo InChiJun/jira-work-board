@@ -50,11 +50,14 @@ CBRD_RE = re.compile(r"CBRD-\d+")
 TIMEOUT = 60
 MAX_BODY = 64 * 1024
 
-GQL = """query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{... on PullRequest{
-number title url createdAt updatedAt isDraft reviewDecision
+PR_FIELDS = """number title url createdAt updatedAt isDraft reviewDecision state mergedAt
 repository{nameWithOwner} author{login}
 reviewRequests(first:20){nodes{requestedReviewer{... on User{login} ... on Team{name}}}}
-commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}"""
+commits(last:1){nodes{commit{statusCheckRollup{state}}}}"""
+GQL = "query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{... on PullRequest{" + PR_FIELDS + "}}}}"
+# merged PRs of board issues: one aliased search per JIRA key, batched into few GraphQL calls
+MERGED_Q = 'is:pr is:merged org:CUBRID "%s" in:title'
+MERGED_BATCH = 25
 PR_QUERIES = {"to_review": "is:pr is:open review-requested:InChiJun org:CUBRID",
               "my_prs": "is:pr is:open author:InChiJun org:CUBRID"}
 
@@ -229,7 +232,10 @@ def get_board():
 # ---------- PRs ----------
 def fetch_pr_list(q):
     out = run(["gh", "api", "graphql", "-f", "query=" + GQL, "-F", "q=" + q])
-    nodes = json.loads(out)["data"]["search"]["nodes"]
+    return parse_prs(json.loads(out)["data"]["search"]["nodes"])
+
+
+def parse_prs(nodes):
     prs = []
     for n in nodes:
         if not n or "number" not in n:
@@ -251,8 +257,26 @@ def fetch_pr_list(q):
             "draft": bool(n.get("isDraft")), "review_decision": n.get("reviewDecision"),
             "review_requests": reqs, "ci": roll.get("state"),
             "jira_key": m.group(0) if m else None,
+            "state": n.get("state"), "merged_at": n.get("mergedAt"),
         })
     return prs
+
+
+def fetch_merged_for_keys(keys):
+    """Merged PRs whose title names one of `keys`, so a board card keeps its PR link after merge."""
+    out = []
+    keys = sorted(set(keys))
+    for i in range(0, len(keys), MERGED_BATCH):
+        chunk = keys[i:i + MERGED_BATCH]
+        parts = ["k%d:search(query:%s,type:ISSUE,first:20){nodes{... on PullRequest{%s}}}"
+                 % (j, json.dumps(MERGED_Q % k), PR_FIELDS) for j, k in enumerate(chunk)]
+        data = json.loads(run(["gh", "api", "graphql", "-f", "query={" + " ".join(parts) + "}"]))["data"]
+        for j, k in enumerate(chunk):
+            kre = re.compile(r"\b%s\b" % re.escape(k))
+            for pr in parse_prs((data.get("k%d" % j) or {}).get("nodes") or []):
+                if kre.search(pr["title"]):  # search is fuzzy; require the exact key (CBRD-123 != CBRD-1234)
+                    out.append(dict(pr, jira_key=k))
+    return out
 
 
 def refresh_prs():
@@ -261,6 +285,8 @@ def refresh_prs():
         c = {"fetched_at": now()}
         for name, q in PR_QUERIES.items():
             c[name] = fetch_pr_list(q)
+        board_keys = [i["key"] for i in read_json(os.path.join(CACHE, "jira.json"), {}).get("issues", [])]
+        c["merged"] = fetch_merged_for_keys(board_keys)
         with lock:
             atomic_write(path, c)
         last_error["prs"] = None
@@ -281,7 +307,8 @@ def get_prs(month):
     ok = err is None
     return {"fetched_at": cache.get("fetched_at"), "source": "gh", "source_ok": ok, "error": err,
             "pr_dashboard_url": PR_DASH % month,
-            "to_review": cache.get("to_review", []), "my_prs": cache.get("my_prs", [])}
+            "to_review": cache.get("to_review", []), "my_prs": cache.get("my_prs", []),
+            "merged": cache.get("merged", [])}
 
 
 # ---------- refresh coordination ----------

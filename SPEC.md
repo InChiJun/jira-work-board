@@ -30,6 +30,7 @@ jira-board/
    So: implement source `"gh"` (works now) as the default, via `gh api graphql` (gh is authenticated):
    - "to_review": `is:pr is:open review-requested:InChiJun org:CUBRID`
    - "my_prs": `is:pr is:open author:InChiJun org:CUBRID`
+   - "merged": per board issue key, `is:pr is:merged org:CUBRID "<KEY>" in:title` (exact key re-checked in the title), so a card keeps its PR link after merge
    Per PR fields: number, title, url, repository nameWithOwner, author login, createdAt, updatedAt, isDraft,
    reviewDecision, reviewRequests (logins/team names), latest commit statusCheckRollup.state (SUCCESS/FAILURE/PENDING/ERROR/null),
    and the CBRD key parsed from the title (`CBRD-\d+`, may be null). One graphql search call per list (first: 100).
@@ -59,7 +60,7 @@ Write atomically (tmp file + os.replace).
   ```json
   {"fetched_at":"...","source":"gh","source_ok":true,"error":null,
    "pr_dashboard_url":"http://192.168.4.2:8770/?month=2026-12&state=open&member=InChiJun&scope=all",
-   "to_review":[PR...], "my_prs":[PR...]}
+   "to_review":[PR...], "my_prs":[PR...], "merged":[PR...]}
   ```
   PR = `{"number","title","url","repo","author","created_at","updated_at","draft","review_decision","review_requests":[...],"ci":"SUCCESS|FAILURE|PENDING|ERROR|null","jira_key"}`.
   Lists are open PRs (not month-filtered server-side); `month` only builds pr_dashboard_url. UI places them on the calendar.
