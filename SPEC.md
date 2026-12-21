@@ -85,3 +85,21 @@ PR calendar: month grid (Mon–Sun), prev/next/today navigation, month in URL ha
 Header: title, last fetched time per source, **업데이트 버튼** (calls POST /api/refresh what=all, spinner, then reloads both views; shows source errors as a non-blocking banner). Keep the update button wired through one JS function `refreshAll()` so future update targets can be added.
 
 Style: clean, dense, readable; light theme with good contrast; responsive enough for a 1440px+ desktop; columns scroll horizontally on narrow screens. No external fonts/CDNs.
+
+## Session automation (2026-12)
+Claude Code hooks on chijun1–4 run `cjboard hook` (async; stdin = hook JSON) → `POST /api/hook`
+(`X-CJBoard-Token` = `CJBOARD_TOKEN` when the server has one). Events: SessionStart, UserPromptSubmit, Stop,
+Notification (decision types only), SessionEnd, PreToolUse(AskUserQuestion) → `Ask`, PostToolUse(Bash) → `Bash` with
+action `pr_create` (`gh pr create`), `run_all` (`gh` + `/run ...`) or `note` (`wt note "..."`).
+- Session title (`session_title`, else the transcript's `custom-title`, cached per session) → issue key (board/done key
+  first). The session's host chijunN → card server sshN.
+- state.json per key adds `server_src`/`progress_src` (`manual` from the UI/`cjboard set`; `auto` from automation;
+  clearing a manual value releases it), `progress_at`, `auto_log` (last 30 `{at, host, text}`). Automation never writes
+  the memo and never overrides a manual value.
+- Effective progress (`GET /api/board`): manual, else the newer of GitHub (my open PR → `pr_review`; `/run` comment by me
+  with gha-ci pending or not yet reported, ≤3h → `ci_test`) vs the session-reported value.
+- `data/sessions.json` (7 days), `data/notifications.json` (last 300). `GET /api/events` → `{rev, unread, items, sessions}`;
+  the page polls it every 10 s and reloads when `rev` changes. `POST /api/notifications/read {ids|all}`.
+  `POST /api/issues/<KEY>/auto {note?, progress?, host?}` (= `cjboard note`).
+- Notifications: `done` on Stop of an issue-linked session; `decision` on AskUserQuestion / permission or input prompts
+  of any session (deduped 60 s).

@@ -15,6 +15,13 @@
   </nav>
   <div class="top-right">
     <div class="fetched" id="fetched" aria-live="polite"></div>
+    <div class="bell-wrap">
+      <button class="btn bell" id="btn-bell" type="button" aria-haspopup="true" aria-expanded="false" aria-label="알림" title="Claude 세션 알림">🔔<span class="bell-n" id="bell-n" hidden></span></button>
+      <div class="noti-panel" id="noti-panel" hidden>
+        <div class="noti-head"><b>세션 알림</b><button class="btn sm" id="noti-readall" type="button">모두 읽음</button></div>
+        <ul class="noti-list" id="noti-list"></ul>
+      </div>
+    </div>
     <a class="btn done-link" id="link-done" href="#done" title="Resolve/Close된 이슈 모음">완료 업무</a>
     <button class="btn primary" id="btn-refresh" type="button">
       <span class="spinner" aria-hidden="true"></span><span class="label">업데이트</span>
@@ -22,6 +29,7 @@
   </div>
 </header>
 
+<div id="toasts" class="toasts" aria-live="polite"></div>
 <div id="banner" class="banner-wrap" role="status" aria-live="polite"></div>
 
 <main>

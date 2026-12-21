@@ -2,6 +2,7 @@
 """CJ Work Board backend (stdlib only). Read-only toward JIRA and GitHub."""
 import argparse
 import fcntl
+import hmac
 import json
 import mimetypes
 import os
@@ -17,13 +18,15 @@ from urllib.parse import urlparse, parse_qs
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(BASE, "static")
-DATA = CACHE = STATE_FILE = STATE_LOCK = BACKUPS = None  # set by set_data_dir()
+DATA = CACHE = STATE_FILE = STATE_LOCK = BACKUPS = SESS_FILE = NOTI_FILE = None  # set by set_data_dir()
 BACKUP_KEEP = 14
 
 
 def set_data_dir(path):
-    global DATA, CACHE, STATE_FILE, STATE_LOCK, BACKUPS
+    global DATA, CACHE, STATE_FILE, STATE_LOCK, BACKUPS, SESS_FILE, NOTI_FILE
     DATA = os.path.abspath(path)
+    SESS_FILE = os.path.join(DATA, "sessions.json")
+    NOTI_FILE = os.path.join(DATA, "notifications.json")
     CACHE = os.path.join(DATA, "cache")
     STATE_FILE = os.path.join(DATA, "state.json")
     STATE_LOCK = os.path.join(DATA, ".state.lock")
@@ -55,6 +58,13 @@ repository{nameWithOwner} author{login}
 reviewRequests(first:20){nodes{requestedReviewer{... on User{login} ... on Team{name}}}}
 commits(last:1){nodes{commit{statusCheckRollup{state}}}}"""
 GQL = "query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{... on PullRequest{" + PR_FIELDS + "}}}}"
+# my open PRs also carry comments (/run commands) and gha-ci statuses, to derive the "CI 테스트중" stage
+MINE_EXTRA = """comments(last:40){nodes{author{login} createdAt body}}
+head:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:80){nodes{... on StatusContext{context state createdAt}}}}}}}"""
+GQL_MINE = ("query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{... on PullRequest{"
+            + PR_FIELDS + " " + MINE_EXTRA + "}}}}")
+GH_ME = "InChiJun"
+CI_QUEUE_SECS = 3 * 3600  # a /run comment with no gha-ci status after it yet counts as "testing" this long
 # merged PRs of board issues: one aliased search per JIRA key, batched into few GraphQL calls
 MERGED_Q = 'is:pr is:merged org:CUBRID "%s" in:title'
 MERGED_BATCH = 25
@@ -193,7 +203,8 @@ def get_done():
     for i in cache.get("issues", []):
         m = state.get(i["key"], {})
         issues.append(dict(i, server=m.get("server", ""), progress=m.get("progress", ""),
-                           memo=m.get("memo", ""), meta_updated_at=m.get("updated_at")))
+                           memo=m.get("memo", ""), meta_updated_at=m.get("updated_at"),
+                           auto_log=(m.get("auto_log") or [])[-5:]))
     err = last_error["done"]
     return {"fetched_at": cache.get("fetched_at"), "source_ok": err is None, "error": err,
             "state_error": state_err, "issues": issues}
@@ -220,18 +231,24 @@ def get_board():
     err = last_error["board"]
     ok = err is None
     state, state_err = read_state_for_view()
+    prs = read_json(os.path.join(CACHE, "prs.json"), {})
+    sessions = active_sessions()
     issues = []
     for i in cache.get("issues", []):
         m = state.get(i["key"], {})
-        issues.append(dict(i, server=m.get("server", ""), progress=m.get("progress", ""),
-                           memo=m.get("memo", ""), meta_updated_at=m.get("updated_at")))
+        prog, prog_src = effective_progress(m, i["key"], prs)
+        issues.append(dict(i, server=m.get("server", ""), progress=prog, progress_src=prog_src,
+                           server_src=src_of(m, "server"),
+                           memo=m.get("memo", ""), meta_updated_at=m.get("updated_at"),
+                           auto_log=(m.get("auto_log") or [])[-5:],
+                           sessions=[x for x in sessions if x.get("key") == i["key"]]))
     return {"fetched_at": cache.get("fetched_at"), "source_ok": ok, "error": err, "state_error": state_err,
             "columns": COLUMNS, "issues": issues}
 
 
 # ---------- PRs ----------
-def fetch_pr_list(q):
-    out = run(["gh", "api", "graphql", "-f", "query=" + GQL, "-F", "q=" + q])
+def fetch_pr_list(q, gql=GQL):
+    out = run(["gh", "api", "graphql", "-f", "query=" + gql, "-F", "q=" + q])
     return parse_prs(json.loads(out)["data"]["search"]["nodes"])
 
 
@@ -259,6 +276,16 @@ def parse_prs(nodes):
             "jira_key": m.group(0) if m else None,
             "state": n.get("state"), "merged_at": n.get("mergedAt"),
         })
+        if "comments" in n:  # GQL_MINE
+            runs = [c.get("createdAt") or "" for c in (n.get("comments") or {}).get("nodes") or []
+                    if c and ((c.get("author") or {}).get("login") or "").lower() == GH_ME.lower() and (c.get("body") or "").strip().startswith("/run")]
+            hc = (n.get("head") or {}).get("nodes") or []
+            ctx = ((((hc[0].get("commit") or {}).get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes")
+                   if hc else None) or []
+            gha = [x for x in ctx if x and (x.get("context") or "").startswith("gha-ci")]
+            prs[-1].update(run_at=max(runs) if runs else None,
+                           gha_pending=any(x.get("state") in ("PENDING", "EXPECTED") for x in gha),
+                           gha_latest_at=max((x.get("createdAt") or "" for x in gha), default=None))
     return prs
 
 
@@ -284,7 +311,7 @@ def refresh_prs():
     try:
         c = {"fetched_at": now()}
         for name, q in PR_QUERIES.items():
-            c[name] = fetch_pr_list(q)
+            c[name] = fetch_pr_list(q, GQL_MINE if name == "my_prs" else GQL)
         keys = [i["key"] for f in ("jira.json", "done.json")
                 for i in read_json(os.path.join(CACHE, f), {}).get("issues", [])]
         c["merged"] = fetch_merged_for_keys(keys)
@@ -340,6 +367,8 @@ def refresh(name, why):
             _inflight.pop(name, None)
         job["done"].set()
     r = job["result"]
+    if leader and r["ok"]:
+        bump()
     log("refresh %s (%s): %s count=%s in %.1fs%s" % (
         name, why, "ok" if r["ok"] else "FAILED", r["count"], time.time() - t0,
         "" if r["ok"] else " error=" + (r["error"] or "")[:200]))
@@ -424,7 +453,7 @@ def read_state_for_view():
 
 
 # temp files of atomic_write(): ".<name>.<8 mkstemp chars>.tmp"
-TMP_RE = re.compile(r"^\.(state|jira|prs|done|state-\d{8})\.json\.[a-z0-9_]{8}\.tmp$")
+TMP_RE = re.compile(r"^\.(state|jira|prs|done|sessions|notifications|state-\d{8})\.json\.[a-z0-9_]{8}\.tmp$")
 TMP_MIN_AGE = 60  # seconds; never touch a temp file another process may be writing right now
 
 
@@ -495,6 +524,11 @@ def save_meta(key, body):
             daily_backup(state)
             m = dict(state.get(key, {"server": "", "progress": "", "memo": ""}))
             m.update({k: body[k] for k in body if k != "append_memo"})
+            if "server" in body:  # picked by hand: automation leaves it alone until cleared
+                m["server_src"] = "manual" if body["server"] else ""
+            if "progress" in body:
+                m["progress_src"] = "manual" if body["progress"] else ""
+                m["progress_at"] = now()
             if "append_memo" in body:
                 cur = m.get("memo", "")
                 m["memo"] = (cur.rstrip("\n") + "\n" + body["append_memo"]) if cur.strip() else body["append_memo"]
@@ -505,7 +539,332 @@ def save_meta(key, body):
             atomic_write(STATE_FILE, state)
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    bump()
     return m
+
+
+# ---------- automation: Claude session hooks, auto fields, notifications ----------
+TOKEN = ""  # CJBOARD_TOKEN; required by /api/hook and /api/issues/<KEY>/auto when set
+STAGE_ORDER = {"": 0, "analysis_impl": 1, "pr_review": 2, "ci_test": 3}
+AUTO_LOG_KEEP = 30
+NOTI_KEEP = 300
+SESSION_KEEP_SECS = 7 * 86400
+SESSION_ACTIVE_SECS = 24 * 3600
+HOST_SERVER_RE = re.compile(r"^chijun(\d+)$")
+ANY_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9})-(\d+)\b")
+HOOK_EVENTS = {"SessionStart", "UserPromptSubmit", "Stop", "Notification", "SessionEnd", "Ask", "Bash", "Resume"}
+HOOK_ACTIONS = {"pr_create", "run_all", "note"}
+DECISION_NTYPES = {"permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"}
+_rev = [0]  # bumped on every change the page should re-read (meta, auto fields, sessions, notifications, refresh)
+_sched = set()
+
+
+def bump():
+    with lock:
+        _rev[0] += 1
+
+
+def iso_ts(s):
+    """ISO-8601 (with Z or offset) -> epoch seconds; None if unparsable."""
+    if not s:
+        return None
+    try:
+        s = s.replace("Z", "+00:00")
+        if len(s) > 6 and s[-3] == ":" and s[-6] in "+-":  # py3.6 %z wants +0000
+            s = s[:-3] + s[-2:]
+        return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except ValueError:
+        return None
+
+
+def ci_running(pr):
+    if pr.get("gha_pending"):
+        return True
+    run_ts = iso_ts(pr.get("run_at"))
+    if run_ts is None:
+        return False
+    last = iso_ts(pr.get("gha_latest_at"))
+    return (last is None or last < run_ts) and time.time() - run_ts < CI_QUEUE_SECS
+
+
+def github_stage(prs, key):
+    """Stage implied by my open PRs for `key`: ci_test while a /run is being tested, else pr_review."""
+    stage = None
+    for pr in prs.get("my_prs") or []:
+        if pr.get("jira_key") != key:
+            continue
+        if ci_running(pr):
+            return "ci_test"
+        stage = "pr_review"
+    return stage
+
+
+def effective_progress(m, key, prs):
+    """(progress, source). A value set by hand wins; otherwise the newest evidence of GitHub vs session reports."""
+    stored = m.get("progress", "")
+    src = src_of(m, "progress")
+    if src == "manual":
+        return stored, "manual"
+    gh = github_stage(prs, key)
+    if gh:
+        gh_ts, own_ts = iso_ts(prs.get("fetched_at")), iso_ts(m.get("progress_at"))
+        if not stored or own_ts is None or (gh_ts is not None and gh_ts >= own_ts):
+            return gh, "github"
+    return stored, ("auto" if stored else "")
+
+
+def src_of(m, field):
+    """Source of a server/progress value. Values from before automation existed (no *_src) were set by hand."""
+    if not m.get(field):
+        return ""
+    return m.get(field + "_src") or "manual"
+
+
+def server_for_host(host):
+    m = HOST_SERVER_RE.match(host or "")
+    return "ssh" + m.group(1) if m else (host or "")[:32]
+
+
+def known_keys():
+    keys = set()
+    for f in ("jira.json", "done.json"):
+        keys.update(i.get("key") for i in read_json(os.path.join(CACHE, f), {}).get("issues", []))
+    keys.discard(None)
+    return keys
+
+
+def key_in(text, known, strict=False):
+    """Issue key mentioned in a session title (or, strict, in a path): a key of my board/done first."""
+    cands = [m.group(0) for m in ANY_KEY_RE.finditer(text or "")]
+    for c in cands:
+        if c in known:
+            return c
+    if strict:
+        return None
+    prefixes = {k.split("-")[0] for k in known} | {"CBRD", "APIS"}
+    for c in cands:
+        if c.split("-")[0] in prefixes:
+            return c
+    return None
+
+
+def mutate_json(path, fn):
+    """Read-modify-write a small side file (sessions/notifications) under the shared data lock."""
+    os.makedirs(DATA, exist_ok=True)
+    with lock, open(STATE_LOCK, "a") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            d = read_json(path, None)
+            if not isinstance(d, dict):
+                d = {}
+            r = fn(d)
+            atomic_write(path, d)
+            return r
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def mutate_state(fn):
+    os.makedirs(DATA, exist_ok=True)
+    with lock, open(STATE_LOCK, "a") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            state = read_state_strict()
+            changed = fn(state)
+            if changed:
+                daily_backup(read_state_strict())
+                atomic_write(STATE_FILE, state)
+            return changed
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def auto_update(key, server=None, progress=None, note=None, host="", progress_if_empty=False):
+    """Fields filled in automatically (session hooks, `cjboard note`). Never touches the memo, and never
+    overrides a server/progress the user picked by hand."""
+    if progress is not None and progress not in STAGE_ORDER:
+        raise ValueError("invalid progress")
+    for name, v in (("server", server), ("note", note), ("host", host)):
+        if v is not None and not isinstance(v, str):
+            raise ValueError(name + " must be a string")
+    if server and len(server) > 32:
+        raise ValueError("server too long (max 32)")
+    note = " ".join((note or "").split())[:300]
+
+    def fn(state):
+        m = dict(state.get(key, {"server": "", "progress": "", "memo": ""}))
+        changed = False
+        if server and src_of(m, "server") != "manual" and (m.get("server") != server or m.get("server_src") != "auto"):
+            m["server"], m["server_src"] = server, "auto"
+            changed = True
+        if progress and src_of(m, "progress") != "manual" and not (progress_if_empty and m.get("progress")):
+            m["progress"], m["progress_src"], m["progress_at"] = progress, "auto", now()
+            changed = True
+        if note:
+            lg = list(m.get("auto_log") or [])
+            lg.append({"at": now(), "host": host[:40], "text": note})
+            m["auto_log"] = lg[-AUTO_LOG_KEEP:]
+            changed = True
+        if changed:
+            m["updated_at"] = now()
+            state[key] = m
+        return changed
+
+    changed = mutate_state(fn)
+    if changed:
+        bump()
+    return changed
+
+
+def add_notification(item, dedupe_secs=0):
+    def fn(d):
+        if not isinstance(d.get("items"), list):
+            d["items"] = []
+        items = d["items"]
+        if dedupe_secs:
+            for x in reversed(items[-30:]):
+                if (x.get("session_id") == item.get("session_id") and x.get("kind") == item.get("kind")
+                        and not x.get("read") and time.time() - (x.get("ts") or 0) < dedupe_secs):
+                    return None
+        d["seq"] = int(d.get("seq") or 0) + 1
+        it = dict(item, id=d["seq"], at=now(), ts=time.time(), read=False)
+        items.append(it)
+        del items[:-NOTI_KEEP]
+        return it
+    it = mutate_json(NOTI_FILE, fn)
+    if it:
+        bump()
+    return it
+
+
+def mark_read(ids=None, all_=False):
+    want = set(ids or [])
+
+    def fn(d):
+        n = 0
+        for x in d.get("items") if isinstance(d.get("items"), list) else []:
+            if isinstance(x, dict) and not x.get("read") and (all_ or x.get("id") in want):
+                x["read"] = True
+                n += 1
+        return n
+    n = mutate_json(NOTI_FILE, fn)
+    if n:
+        bump()
+    return n
+
+
+def active_sessions():
+    d = read_json(SESS_FILE, {})
+    ss = d.get("sessions") if isinstance(d, dict) else None
+    cut = time.time() - SESSION_ACTIVE_SECS
+    out = [dict(s, session_id=sid) for sid, s in (ss if isinstance(ss, dict) else {}).items()
+           if isinstance(s, dict) and s.get("state") != "ended" and (s.get("last_ts") or 0) >= cut]
+    return sorted(out, key=lambda s: -(s.get("last_ts") or 0))
+
+
+def get_events():
+    d = read_json(NOTI_FILE, {})
+    items = d.get("items") if isinstance(d, dict) else None
+    items = [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    return {"rev": _rev[0], "unread": sum(1 for x in items if not x.get("read")),
+            "items": list(reversed(items[-50:])), "sessions": active_sessions()}
+
+
+def schedule_refresh(name, delay):
+    """Re-fetch a source soon (e.g. after a session created a PR or ran /run all); one pending at a time."""
+    with _inflight_lock:
+        if name in _sched:
+            return
+        _sched.add(name)
+
+    def go():
+        with _inflight_lock:
+            _sched.discard(name)
+        refresh(name, "hook")
+    t = threading.Timer(delay, go)
+    t.daemon = True
+    t.start()
+
+
+def s_(b, k, n):
+    v = b.get(k)
+    return v[:n] if isinstance(v, str) else ""
+
+
+def handle_hook(b):
+    """One Claude Code hook event from any server, normalized by `cjboard hook`."""
+    if not isinstance(b, dict):
+        raise ValueError("body must be a JSON object")
+    ev, sid, host = s_(b, "event", 32), s_(b, "session_id", 64), s_(b, "host", 40)
+    if ev not in HOOK_EVENTS:
+        raise ValueError("unknown event")
+    if not sid:
+        raise ValueError("session_id required")
+    title, cwd, text = s_(b, "title", 200), s_(b, "cwd", 300), s_(b, "text", 1500)
+    ntype, action, note = s_(b, "ntype", 40), s_(b, "action", 20), s_(b, "note", 300)
+    if action and action not in HOOK_ACTIONS:
+        raise ValueError("unknown action")
+    known = known_keys()
+    decision = ev == "Ask" or (ev == "Notification" and ntype in DECISION_NTYPES)
+    ts, t = time.time(), now()
+
+    def fn(d):
+        if not isinstance(d.get("sessions"), dict):
+            d["sessions"] = {}
+        ss = d["sessions"]
+        s = dict(ss.get(sid) if isinstance(ss.get(sid), dict) else {"started_at": t})
+        s["title"] = title or s.get("title", "")
+        s["cwd"] = cwd or s.get("cwd", "")
+        s["key"] = key_in(s["title"], known) or key_in(s["cwd"], known, strict=True)
+        s.update(host=host, server=server_for_host(host), last_event=ev, last_at=t, last_ts=ts)
+        prev_turn = s.get("turn_ts")
+        if ev == "UserPromptSubmit":
+            s["state"], s["turn_ts"] = "working", ts
+        elif ev in ("Stop", "SessionStart"):
+            s["state"] = "idle"
+        elif decision:
+            s["state"] = "waiting"
+        elif ev == "SessionEnd":
+            s["state"] = "ended"
+        elif s.get("state") == "waiting":  # the user answered / approved and the turn goes on
+            s["state"] = "working"
+        ss[sid] = s
+        for k in [k for k, v in ss.items() if not isinstance(v, dict) or (v.get("last_ts") or 0) < ts - SESSION_KEEP_SECS]:
+            del ss[k]
+        return dict(s, prev_turn=prev_turn)
+
+    s = mutate_json(SESS_FILE, fn)
+    bump()
+    key = s.get("key")
+    base = {"session_id": sid, "host": host, "server": s["server"], "title": s["title"], "key": key}
+    if ev == "Stop" and key:
+        dur = int(ts - s["prev_turn"]) if s.get("prev_turn") else None
+        add_notification(dict(base, kind="done", text=text, secs=dur))
+        if (cache_age("prs") or 1e9) > 300:
+            schedule_refresh("prs", 5)
+    elif decision:
+        add_notification(dict(base, kind="decision", text=text or ntype), dedupe_secs=60)
+    if key and key in known and ev != "SessionEnd":
+        srv = s["server"]
+        if action == "pr_create":
+            auto_update(key, server=srv, progress="pr_review", note=note or "PR 올림", host=host)
+            schedule_refresh("prs", 45)
+        elif action == "run_all":
+            auto_update(key, server=srv, progress="ci_test", note=note or "CI 실행 (/run all)", host=host)
+            schedule_refresh("prs", 120)
+        elif action == "note":
+            auto_update(key, server=srv, note=note, host=host)
+        elif ev == "UserPromptSubmit" and not github_stage(read_json(os.path.join(CACHE, "prs.json"), {}), key):
+            auto_update(key, server=srv, progress="analysis_impl", host=host, progress_if_empty=True)
+        else:
+            auto_update(key, server=srv, host=host)
+    return {"ok": True, "key": key, "state": s.get("state")}
+
+
+def token_ok(h):
+    if not TOKEN:
+        return True
+    return hmac.compare_digest((h.headers.get("X-CJBoard-Token") or "").encode(), TOKEN.encode())
 
 
 # ---------- HTTP ----------
@@ -580,6 +939,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, get_board())
         if p == "/api/done":
             return self.send_json(200, get_done())
+        if p == "/api/events":
+            return self.send_json(200, get_events())
         if p == "/api/prs":
             month = (parse_qs(u.query).get("month") or [datetime.now().strftime("%Y-%m")])[0]
             if not MONTH_RE.match(month):
@@ -618,10 +979,52 @@ class H(BaseHTTPRequestHandler):
             log("save %s FAILED: %s" % (key, e))
             return self.send_json(500, {"error": "save failed: %s" % e})
 
+    def write_call(self, fn):
+        try:
+            return self.send_json(200, fn(self.body()))
+        except StateError as e:
+            return self.send_json(500, {"error": str(e)})
+        except (ValueError, UnicodeDecodeError, AttributeError, TypeError) as e:
+            return self.send_json(400, {"error": str(e)})
+        except OSError as e:
+            log("%s FAILED: %s" % (self.path, e))
+            return self.send_json(500, {"error": "save failed: %s" % e})
+        except Exception as e:  # noqa: BLE001
+            log("%s FAILED: %r" % (self.path, e))
+            return self.send_json(500, {"error": "internal error"})
+
     def do_POST(self):
         if not self.host_ok():
             return
-        if urlparse(self.path).path != "/api/refresh":
+        p = urlparse(self.path).path
+        if p == "/api/hook":
+            if not token_ok(self):
+                return self.send_json(401, {"error": "bad token"})
+            return self.write_call(handle_hook)
+        m = re.match(r"^/api/issues/([^/]+)/auto$", p)
+        if m:
+            if not token_ok(self):
+                return self.send_json(401, {"error": "bad token"})
+            key = m.group(1)
+            if not KEY_RE.match(key):
+                return self.send_json(400, {"error": "invalid issue key"})
+
+            def auto(b):
+                if not isinstance(b, dict) or set(b) - {"progress", "note", "host", "server"}:
+                    raise ValueError("fields: progress, note, host, server")
+                host = b.get("host") or ""
+                return {"ok": True, "changed": auto_update(
+                    key, server=b.get("server") or (server_for_host(host) if host else None),
+                    progress=b.get("progress") or None, note=b.get("note"), host=host)}
+            return self.write_call(auto)
+        if p == "/api/notifications/read":
+            def rd(b):
+                ids = b.get("ids") or []
+                if not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
+                    raise ValueError("ids must be a list of ints")
+                return {"ok": True, "marked": mark_read(ids, bool(b.get("all")))}
+            return self.write_call(rd)
+        if p != "/api/refresh":
             return self.send_json(404, {"error": "not found"})
         try:
             what = (self.body() or {}).get("what", "all")
@@ -657,9 +1060,12 @@ def main():
                     default=int(os.environ.get("CJBOARD_AUTO_REFRESH") or 0),
                     help="refresh board/prs/done every SECONDS in the background (env CJBOARD_AUTO_REFRESH; 0=off)")
     a = ap.parse_args()
-    global STARTED_AT, AUTO_REFRESH, VERSION
+    global STARTED_AT, AUTO_REFRESH, VERSION, TOKEN
     set_data_dir(a.data_dir)
     AUTO_REFRESH = max(0, a.auto_refresh)
+    TOKEN = os.environ.get("CJBOARD_TOKEN") or ""
+    if not TOKEN:
+        print("WARNING: CJBOARD_TOKEN not set - /api/hook and /api/issues/<KEY>/auto accept any caller", flush=True)
     STARTED_AT = now()
     VERSION = read_version()
     ALLOWED_HOSTS.update(h.lower() for h in a.allow_host)
