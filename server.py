@@ -38,8 +38,11 @@ set_data_dir(os.environ.get("CJBOARD_DATA_DIR") or os.path.join(BASE, "data"))
 JQL = ('project in (CBRD, "CUBRID Manuals", "CUBRID APIs") AND status in '
        '(Open, Confirmed, Analysis, Develop, Handover, "To Do") AND assignee = chijun '
        'ORDER BY updatedDate DESC')
-# Completed work: everything assigned to me whose status category is Done (Closed/Done, any resolution)
-DONE_JQL = "assignee = chijun AND statusCategory = Done ORDER BY resolutiondate DESC"
+# Completed work: assigned to me and Done-category (Closed/Done) or resolved (Resolved/Test/Tested;
+# APIS 'Resolved' is not in the Done category), excluding issues that are still on the board
+DONE_JQL = ('assignee = chijun AND (statusCategory = Done OR resolution is not EMPTY) '
+            'AND status not in (Open, Confirmed, Analysis, Develop, Handover, "To Do") '
+            'ORDER BY resolutiondate DESC')
 DONE_FIELDS = "summary,status,resolution,resolutiondate,priority,issuetype,customfield_210441,fixVersions"
 COLUMNS = ["OPEN", "CONFIRMED", "ANALYSIS", "DEVELOP", "HANDOVER"]
 STATUS_COLUMN = {"1": "OPEN", "100201": "OPEN", "100101": "CONFIRMED",
