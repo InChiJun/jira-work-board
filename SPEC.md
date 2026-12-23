@@ -55,7 +55,7 @@ Write atomically (tmp file + os.replace).
                "server":"ssh2","progress":"pr_review","memo":"...","meta_updated_at":"..."}]}
   ```
   Served from cache; fetches if no cache yet. If the fetch fails, return last cache with `source_ok:false, error:"..."`.
-- `PUT /api/issues/<KEY>/meta` body `{"server"?,"progress"?,"memo"?}` (partial) → returns the saved meta. Validate KEY `^[A-Z][A-Z0-9]+-\d+$`, progress enum, lengths; 400 on bad input.
+- `PUT /api/issues/<KEY>/meta` body `{"server"?,"progress"?,"memo"?,"base_memo"?}` (partial; with `base_memo` = the memo the edit started from, a memo changed meanwhile → 409 `{error, memo}` and nothing is saved) → returns the saved meta. Validate KEY `^[A-Z][A-Z0-9]+-\d+$`, progress enum, lengths; 400 on bad input.
 - `GET /api/prs?month=YYYY-MM` →
   ```json
   {"fetched_at":"...","source":"gh","source_ok":true,"error":null,
@@ -94,12 +94,15 @@ action `pr_create` (`gh pr create`), `run_all` (`gh` + `/run ...`) or `note` (`w
 - Session title (`session_title`, else the transcript's `custom-title`, cached per session) → issue key (board/done key
   first). The session's host chijunN → card server sshN.
 - state.json per key adds `server_src`/`progress_src` (`manual` from the UI/`cjboard set`; `auto` from automation;
-  clearing a manual value releases it), `progress_at`, `auto_log` (last 30 `{at, host, text}`). Automation never writes
+  clearing a manual value releases it), `progress_at`, `auto_log` (`{at, host, text, kind?}`). Automation never writes
   the memo and never overrides a manual value.
 - Effective progress (`GET /api/board`): manual, else the newer of GitHub (my open PR → `pr_review`; `/run` comment by me
   with gha-ci pending or not yet reported, ≤3h → `ci_test`) vs the session-reported value.
 - `data/sessions.json` (7 days), `data/notifications.json` (last 300). `GET /api/events` → `{rev, unread, items, sessions}`;
   the page polls it every 10 s and reloads when `rev` changes. `POST /api/notifications/read {ids|all}`.
   `POST /api/issues/<KEY>/auto {note?, progress?, host?}` (= `cjboard note`).
-- Notifications: `done` on Stop of an issue-linked session; `decision` on AskUserQuestion / permission or input prompts
-  of any session (deduped 60 s).
+- Notifications are decisions only: AskUserQuestion, permission or input prompts, and a turn whose final answer ends
+  with a question, from any session (deduped 60 s). `/api/events` also carries `state_error` (page banner).
+- Every finished turn of an issue-linked session is logged under the card's memo: `auto_log` entry with `kind: "turn"`
+  (first non-heading line of the answer + minutes). Turns and milestones are capped at 30 each.
+- `POST /api/pins/release {keys}` turns manual server/progress values into `auto` without clearing them.

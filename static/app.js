@@ -46,7 +46,7 @@ async function api(path, opts) {
   const r = await fetch(path, o);
   let data = null;
   try { data = await r.json(); } catch (_) { /* non-json */ }
-  if (!r.ok) throw new Error((data && (data.error || data.message)) || `HTTP ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error((data && (data.error || data.message)) || `HTTP ${r.status}`), { status: r.status, data });
   return data;
 }
 const kstFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -73,6 +73,18 @@ function setBanner(id, msg, cls) {
       el('button', { type: 'button', 'aria-label': '알림 닫기', text: '×', onclick: () => setBanner(bid, null) })));
   }
 }
+
+/* ---------- memo conflicts ---------- */
+// Same memo changed in another tab/CLI while it was being edited here: autosave stops and the user picks.
+function conflictBox(theirs, pick) {
+  const btn = (text, v) => el('button', { type: 'button', class: 'btn sm', text, onclick: () => pick(v) });
+  return el('div', { class: 'conflict', role: 'alert' },
+    el('b', { text: '다른 곳에서 이 메모가 바뀌어 저장을 멈췄습니다' }),
+    el('div', { class: 'theirs', text: theirs || '(비어 있음)' }),
+    el('div', { class: 'acts' }, btn('내 내용으로 저장', 'mine'), btn('위 내용 사용', 'theirs'), btn('둘 다 남기기', 'both')));
+}
+const joinMemo = (theirs, mine) => [theirs.trimEnd(), mine].filter(Boolean).join('\n');
+const tooLong = (theirs, mine) => { const over = joinMemo(theirs, mine).length > 4000; if (over) window.alert('합치면 4000자를 넘습니다. 내용을 줄인 뒤 다시 골라 주세요.'); return over; };
 
 /* ---------- board ---------- */
 const filters = () => ({ text: $('f-text').value.trim().toLowerCase(), server: $('f-server').value, progress: $('f-progress').value, version: $('f-version').value });
@@ -126,7 +138,8 @@ function buildCard(issue) {
   c.srvSrc = el('span', { class: 'src' });
   c.progSrc = el('span', { class: 'src' });
   c.sess = el('div', { class: 'sess' });
-  c.autolog = el('ul', { class: 'autolog', 'aria-label': '자동 기록' });
+  c.autolog = el('ul', { class: 'autolog', 'aria-label': '작업 로그' });
+  c.logMore = el('button', { type: 'button', class: 'more', 'aria-expanded': 'false', onclick: () => { c.logOpen = !c.logOpen; paintLog(c); } });
   c.steps = STEPS.map(([val, label], idx) => {
     const b = el('button', { type: 'button', class: 'step', text: label, 'aria-pressed': 'false', title: '누르면 직접 지정(고정), 고정된 단계를 다시 누르면 자동으로 복귀' });
     b.addEventListener('click', () => {
@@ -140,13 +153,17 @@ function buildCard(issue) {
   });
   c.save = el('span', { class: 'save', role: 'status' });
   c.memo = el('textarea', { rows: '2', maxlength: '4000', placeholder: '메모', 'aria-label': `${issue.key} 메모` });
+  c.base = issue.memo || ''; // the stored memo this textarea was last in step with
+  c.conflict = null;
+  c.conf = el('div', { hidden: true });
   c.memo.addEventListener('input', () => {
     fitTa(c.memo, 480);
     c.dirty = true; clearTimeout(c.timer);
+    if (c.conflict) return;
     setSave(c, '', '');
     c.timer = setTimeout(() => flushMemo(c), MEMO_DEBOUNCE);
   });
-  c.memo.addEventListener('blur', () => flushMemo(c));
+  c.memo.addEventListener('blur', () => { flushMemo(c); syncMemo(c, true); });
   c.chips = el('div', { class: 'pr-chips' });
   c.root = el('article', { class: 'card', 'data-key': issue.key },
     el('div', { class: 'card-top' }, c.link, c.ver, c.prio, c.type, c.raw),
@@ -154,8 +171,8 @@ function buildCard(issue) {
     el('div', { class: 'row' }, el('label', { for: `srv-${issue.key}`, text: '서버' }), c.server, c.srvSrc),
     el('div', { class: 'row', role: 'group', 'aria-label': '진행상태' }, el('span', { class: 'lbl', text: '진행' }), el('div', { class: 'stepper' }, ...c.steps), c.progSrc),
     c.sess,
-    el('div', { class: 'memo' }, el('div', { class: 'memo-head' }, el('span', { class: 'lbl', text: '메모' }), c.save), c.memo),
-    c.autolog,
+    el('div', { class: 'memo' }, el('div', { class: 'memo-head' }, el('span', { class: 'lbl', text: '메모' }), c.save), c.memo, c.conf),
+    c.autolog, c.logMore,
     c.chips);
   return c;
 }
@@ -166,7 +183,7 @@ function paintSrc(c) {
   c.srvSrc.title = ss === 'manual' ? '직접 지정 — 미지정으로 바꾸면 세션 기준 자동 반영' : ss === 'auto' ? 'Claude 세션 제목의 이슈 키로 자동 반영' : '';
   c.progSrc.textContent = SRC_LABEL[ps] || '';
   c.progSrc.className = 'src' + (ps === 'manual' ? ' manual' : '');
-  c.progSrc.title = ps === 'manual' ? '직접 지정 — 같은 단계를 다시 누르면 자동으로 복귀' : ps === 'github' ? 'GitHub PR/CI 상태로 자동 판단' : ps === 'auto' ? 'Claude 세션이 보고' : '';
+  c.progSrc.title = ps === 'manual' ? '직접 지정 — 같은 단계를 다시 누르면 자동으로 복귀' : ps === 'github' ? 'GitHub PR/CI 상태로 자동 판단' : ps === 'auto' ? '세션이 보고했거나 고정을 푼 값 — 새 상태가 오면 자동으로 바뀜' : '';
 }
 function paintSessions(c) {
   const list = c.issue.sessions || [];
@@ -174,10 +191,19 @@ function paintSessions(c) {
     el('i', { class: 'dot', 'aria-hidden': 'true' }), el('span', { text: `${s.server || s.host} ${SES_LABEL[s.state] || ''} · ${ago(s.last_at)}` }))));
   c.sess.hidden = !list.length;
   c.root.classList.toggle('waiting', list.some((s) => s.state === 'waiting'));
-  const log = (c.issue.auto_log || []).slice(-2).reverse();
-  c.autolog.replaceChildren(...log.map((x) => el('li', {}, el('span', { class: 't', text: `${shortTime(x.at)} ${hostServer(x.host)}` }), el('span', { text: x.text }))));
-  c.autolog.title = (c.issue.auto_log || []).slice().reverse().map((x) => `${shortTime(x.at)} ${hostServer(x.host)} ${x.text}`).join('\n');
-  c.autolog.hidden = !log.length;
+  paintLog(c);
+}
+// Work log under the memo: finished turns (plain) and milestones such as PR/CI/notes (bold), newest first.
+const LOG_SHORT = 3;
+function paintLog(c) {
+  const all = (c.issue.auto_log || []).slice().reverse();
+  c.autolog.replaceChildren(...(c.logOpen ? all : all.slice(0, LOG_SHORT)).map((x) => el('li', { class: x.kind === 'turn' ? null : 'mark', title: x.text },
+    el('span', { class: 't', text: `${shortTime(x.at)} ${hostServer(x.host)}` }), el('span', { text: x.text }))));
+  c.autolog.classList.toggle('open', !!c.logOpen);
+  c.autolog.hidden = !all.length;
+  c.logMore.hidden = all.length <= LOG_SHORT;
+  c.logMore.textContent = c.logOpen ? '로그 접기' : `로그 ${all.length - LOG_SHORT}개 더보기`;
+  c.logMore.setAttribute('aria-expanded', String(!!c.logOpen));
 }
 function paintSteps(c) {
   const cur = STEPS.findIndex(([v]) => v === c.issue.progress);
@@ -204,7 +230,10 @@ function updateCard(c, issue) {
     // response older than what this card already saved (or a save is still queued): keep local meta
     issue = Object.assign({}, issue, { server: old.server, server_src: old.server_src, progress: old.progress, progress_src: old.progress_src, memo: old.memo, meta_updated_at: old.meta_updated_at });
   }
+  // the board data was requested before this card's last memo save finished: its memo may be the old one
+  if (c.savedAt > state.boardAt) issue = Object.assign({}, issue, { memo: c.base });
   c.issue = issue;
+  if (c.conflict && c.conflict.at < state.boardAt && !state.board.state_error && (issue.memo || '') !== c.conflict.theirs) showConflict(c, issue.memo || '');
   c.link.textContent = issue.key; c.link.href = safeUrl(issue.url);
   c.prio.textContent = issue.priority || ''; c.prio.hidden = !issue.priority;
   c.prio.className = 'badge' + (/blocker|critical|urgent/i.test(issue.priority || '') ? ' p-high' : /major|high/i.test(issue.priority || '') ? ' p-mid' : '');
@@ -220,8 +249,7 @@ function updateCard(c, issue) {
   if (srv && ![...c.server.options].some((o) => o.value === srv)) c.server.append(el('option', { value: srv, text: srv }));
   if (document.activeElement !== c.server) c.server.value = srv;
   paintSteps(c); paintSrc(c); paintSessions(c);
-  const memoBusy = document.activeElement === c.memo || c.dirty || c.inflight;
-  if (!memoBusy && c.memo.value !== (issue.memo || '')) c.memo.value = issue.memo || '';
+  syncMemo(c);
   requestAnimationFrame(() => fitTa(c.memo, 480));
   c.chips.replaceChildren();
   for (const { pr, kind } of state.prsByKey.get(issue.key) || []) c.chips.append(chipFor(pr, kind));
@@ -232,13 +260,33 @@ function setSave(c, cls, text) {
   c.save.className = 'save ' + cls; c.save.textContent = text;
   if (cls === 'ok') c.fadeTimer = setTimeout(() => { if (c.save.classList.contains('ok')) c.save.textContent = ''; }, 3000);
 }
+function syncMemo(c, leaving) {
+  if (c.dirty || c.inflight || c.conflict || (!leaving && document.activeElement === c.memo)) return;
+  c.base = c.issue.memo || '';
+  if (c.memo.value !== c.base) { c.memo.value = c.base; fitTa(c.memo, 480); }
+}
+function showConflict(c, theirs) {
+  c.conflict = { theirs, at: performance.now() }; c.dirty = true; c.again = false; clearTimeout(c.timer);
+  setSave(c, 'fail', '저장 안 됨');
+  c.conf.replaceChildren(conflictBox(theirs, (v) => {
+    const mine = c.memo.value;
+    if (v === 'both' && tooLong(theirs, mine)) return;
+    c.conflict = null; c.conf.hidden = true; c.conf.replaceChildren();
+    c.base = theirs; c.issue.memo = theirs;
+    c.memo.value = v === 'mine' ? mine : v === 'both' ? joinMemo(theirs, mine) : theirs;
+    fitTa(c.memo, 480);
+    c.dirty = c.memo.value !== theirs;
+    setSave(c, '', ''); flushMemo(c);
+  }));
+  c.conf.hidden = false;
+}
 function flushMemo(c) {
   clearTimeout(c.timer);
-  if (!c.dirty) return;
+  if (!c.dirty || c.conflict) return;
   if (c.inflight) { c.again = true; return; }
   const value = c.memo.value;
   c.dirty = false;
-  saveMeta(c, { memo: value }, value);
+  saveMeta(c, { memo: value, base_memo: c.base }, value);
 }
 function saveMeta(c, patch, memoSent, onFail) {
   if ('memo' in patch) return doSaveMeta(c, patch, memoSent, onFail);
@@ -249,7 +297,8 @@ function saveMeta(c, patch, memoSent, onFail) {
 }
 async function doSaveMeta(c, patch, memoSent, onFail) {
   const isMemo = 'memo' in patch;
-  if (isMemo) c.inflight = true;
+  const lost = c.sent; // sent earlier without an answer: the server may have stored it
+  if (isMemo) { c.inflight = true; c.sent = memoSent; }
   setSave(c, 'saving', '저장 중…');
   try {
     const saved = await api(`/api/issues/${encodeURIComponent(c.key)}/meta`, { method: 'PUT', body: patch });
@@ -258,9 +307,11 @@ async function doSaveMeta(c, patch, memoSent, onFail) {
       if (('server' in patch && !patch.server) || ('progress' in patch && !patch.progress)) setTimeout(loadBoard, 300); // released: show the automatic value
       if (saved.updated_at) c.issue.meta_updated_at = saved.updated_at;
     }
-    if (isMemo) c.issue.memo = memoSent;
+    if (isMemo) { c.issue.memo = memoSent; c.base = memoSent; c.sent = null; c.savedAt = performance.now(); }
     setSave(c, 'ok', '저장됨');
   } catch (e) {
+    if (isMemo && e.status === 409 && e.data && e.data.memo === lost) { c.base = lost; c.dirty = c.again = true; return; }
+    if (isMemo && e.status === 409 && e.data) { c.sent = null; showConflict(c, e.data.memo || ''); return; }
     if (isMemo) c.dirty = true;
     setSave(c, 'fail', '저장 실패');
     c.save.title = e.message;
@@ -315,13 +366,27 @@ function renderBoard() {
     col._empty.hidden = vis.length > 0;
     if (col._empty.parentNode !== col._body || col._body.lastChild !== col._empty) col._body.append(col._empty);
   });
-  for (const [k, c] of state.cards) if (!seen.has(k)) { if (c.root.contains(document.activeElement)) continue; c.root.remove(); state.cards.delete(k); }
+  for (const [k, c] of state.cards) if (!seen.has(k)) { if (c.root.contains(document.activeElement) || c.conflict || c.dirty || c.inflight) continue; c.root.remove(); state.cards.delete(k); }
   $('count-total').textContent = `${shown} / ${b.issues.length}건`;
+  const n = pinnedKeys().length;
+  $('btn-unpin').textContent = `고정 해제 (${n})`; $('btn-unpin').hidden = !n;
+}
+// cards shown by the current filters whose server or stage was picked by hand
+function pinnedKeys() {
+  const f = filters();
+  return ((state.board && state.board.issues) || []).filter((i) => matches(i, f) && ((i.server && i.server_src === 'manual') || (i.progress && i.progress_src === 'manual'))).map((i) => i.key);
+}
+async function releasePins() {
+  const keys = pinnedKeys();
+  if (!keys.length || !window.confirm(`화면에 보이는 이슈 ${keys.length}건에서 직접 지정한 서버/진행상태의 고정을 풉니다.\n지금 값은 그대로 두고, 이후 세션과 GitHub 상태에 따라 자동으로 바뀝니다.`)) return;
+  try { await api('/api/pins/release', { method: 'POST', body: { keys } }); setBanner('unpin', null); } catch (e) { setBanner('unpin', '고정 해제 실패: ' + e.message, 'err'); }
+  loadBoard();
 }
 
 async function loadBoard() {
+  const at = performance.now();
   try {
-    state.board = await api('/api/board'); state.boardErr = null; state.boardLoaded = true;
+    state.board = await api('/api/board'); state.boardAt = at; state.boardErr = null; state.boardLoaded = true;
     setBanner('board', state.board.source_ok === false ? `JIRA 조회 실패 (캐시 표시 중): ${state.board.error || '알 수 없는 오류'}` : null);
   } catch (e) { state.boardErr = e.message; if (!state.boardLoaded) setBanner('board', null); else setBanner('board', 'JIRA 보드 로드 실패: ' + e.message, 'err'); }
   renderBoard(); renderFetched();
@@ -465,12 +530,18 @@ async function refreshAll() {
 
 /* ---------- completed work (hidden page, #done) ---------- */
 async function loadDone() {
-  const list = $('done-list');
+  const list = $('done-list'), at = performance.now();
   if (!state.doneLoaded) list.replaceChildren(el('div', { class: 'empty', text: '불러오는 중…' }));
   try {
     const d = await api('/api/done');
     // don't let a reload overwrite memos that are unsaved or still saving
-    for (const i of d.issues || []) { const s = doneSaves.get(i.key); if (s && (s.dirty || s.inflight)) i.memo = s.issue.memo; }
+    for (const i of d.issues || []) { 
+      const s = doneSaves.get(i.key);
+      if (!s) continue;
+      if (s.conflict && s.conflict.at < at && !d.state_error) s.conflict.theirs = i.memo || '';
+      if (s.dirty || s.inflight || s.conflict) i.memo = s.issue.memo;
+      else if (s.savedAt > at) i.memo = s.base;
+    }
     state.done = d; state.doneLoaded = true;
     setBanner('src-done', d.source_ok === false ? `완료 업무 업데이트 실패(캐시 표시 중): ${d.error || ''}` : null, 'err');
     syncDoneFilters(); renderDone();
@@ -500,26 +571,48 @@ function doneMemo(i) {
   ta.value = i.memo || '';
   const s = doneSaves.get(i.key) || { timer: 0, inflight: false, again: false };
   doneSaves.set(i.key, s);
-  s.ta = ta; s.st = st; s.issue = i;
+  s.ta = ta; s.st = st; s.issue = i; s.conf = el('div', { class: 'd-conf', hidden: true });
+  if (!s.dirty && !s.inflight && !s.conflict) s.base = i.memo || '';
+  if (s.conflict) showDoneConflict(i.key, s.conflict.theirs);
   if (s.inflight) { st.className = 'save saving'; st.textContent = '저장 중…'; }
   const fit = () => fitTa(ta, 480);
-  ta.addEventListener('input', () => { i.memo = ta.value; s.dirty = true; clearTimeout(s.timer); s.timer = setTimeout(() => saveDoneMemo(i.key), 800); fit(); });
+  ta.addEventListener('input', () => { i.memo = ta.value; s.dirty = true; clearTimeout(s.timer); if (!s.conflict) s.timer = setTimeout(() => saveDoneMemo(i.key), 800); fit(); });
   ta.addEventListener('blur', () => { if (s.dirty) { clearTimeout(s.timer); saveDoneMemo(i.key); } });
   requestAnimationFrame(fit);
-  return el('div', { class: 'd-memo' }, ta, st);
+  return el('div', { class: 'd-memo' }, ta, st, s.conf);
+}
+function showDoneConflict(key, theirs) {
+  const s = doneSaves.get(key);
+  s.conflict = { theirs, at: performance.now() }; s.dirty = true; s.again = false; clearTimeout(s.timer);
+  s.st.className = 'save fail'; s.st.textContent = '저장 안 됨';
+  s.conf.replaceChildren(conflictBox(theirs, (v) => {
+    const mine = s.ta.value;
+    if (v === 'both' && tooLong(theirs, mine)) return;
+    s.conflict = null; s.conf.hidden = true; s.conf.replaceChildren(); s.base = theirs;
+    s.issue.memo = s.ta.value = v === 'mine' ? mine : v === 'both' ? joinMemo(theirs, mine) : theirs;
+    fitTa(s.ta, 480);
+    s.dirty = s.ta.value !== theirs;
+    s.st.className = 'save'; s.st.textContent = '';
+    if (s.dirty) saveDoneMemo(key);
+  }));
+  s.conf.hidden = false;
 }
 async function saveDoneMemo(key) {
   const s = doneSaves.get(key);
-  if (!s) return;
+  if (!s || s.conflict) return;
   if (s.inflight) { s.again = true; return; }
   s.inflight = true; s.dirty = false;
-  const memo = s.issue.memo || '';
+  const memo = s.issue.memo || '', lost = s.sent;
+  s.sent = memo;
   s.st.className = 'save saving'; s.st.textContent = '저장 중…';
   try {
-    const saved = await api(`/api/issues/${encodeURIComponent(key)}/meta`, { method: 'PUT', body: { memo } });
+    const saved = await api(`/api/issues/${encodeURIComponent(key)}/meta`, { method: 'PUT', body: { memo, base_memo: s.base || '' } });
+    s.base = memo; s.sent = null; s.savedAt = performance.now();
     if (saved && saved.updated_at) s.issue.meta_updated_at = saved.updated_at;
     s.st.className = 'save ok'; s.st.textContent = '저장됨'; s.st.title = '';
   } catch (e) {
+    if (e.status === 409 && e.data && e.data.memo === lost) { s.base = lost; s.dirty = s.again = true; return; }
+    if (e.status === 409 && e.data) { s.sent = null; showDoneConflict(key, e.data.memo || ''); return; }
     s.dirty = true;
     s.st.className = 'save fail'; s.st.textContent = '저장 실패'; s.st.title = e.message;
   } finally {
@@ -541,6 +634,7 @@ function renderDone() {
   const all = state.done.issues || [];
   const q = $('d-text').value.trim().toLowerCase(), y = $('d-year').value, t = $('d-type').value, r = $('d-res').value;
   const vis = all.filter((i) => {
+    if ((doneSaves.get(i.key) || {}).conflict) return true; // never hide text that is saved nowhere
     const day = kstDate(i.resolved) || '';
     if (y && !day.startsWith(y)) return false;
     if (t && i.type !== t) return false;
@@ -568,7 +662,7 @@ function renderDone() {
         vers.length ? el('span', { class: 'badge ver', text: vers.join(', ') }) : null,
         el('span', { class: 'badge ' + (fixed ? 'res-ok' : 'res-other'), text: i.resolution || i.status || '' }),
         ...(state.prsByKey.get(i.key) || []).map(({ pr, kind }) => chipFor(pr, kind)),
-        (i.auto_log || []).length ? el('span', { class: 'd-auto', title: i.auto_log.slice().reverse().map((x) => `${shortTime(x.at)} ${hostServer(x.host)} ${x.text}`).join('\n'), text: '자동: ' + i.auto_log[i.auto_log.length - 1].text }) : null,
+        (i.auto_log || []).length ? el('span', { class: 'd-auto', title: i.auto_log.slice().reverse().map((x) => `${shortTime(x.at)} ${hostServer(x.host)} ${x.text}`).join('\n'), text: '로그: ' + (i.auto_log.filter((x) => x.kind !== 'turn').pop() || i.auto_log[i.auto_log.length - 1]).text }) : null,
         doneMemo(i)));
     }
     frag.append(el('section', { class: 'done-group' }, el('h3', {}, el('span', { text: m }), el('span', { class: 'n', text: `${items.length}건` })), ul));
@@ -577,11 +671,10 @@ function renderDone() {
 }
 
 /* ---------- notifications (Claude sessions) ---------- */
-const ev = { rev: null, lastId: null, items: [], unread: 0 };
+const ev = { stateErr: null, rev: null, lastId: null, items: [], unread: 0 };
 function notiLabel(x) { return `${x.server || hostServer(x.host)} · ${x.key || x.title || '세션'}`; }
 function notiText(x) {
-  const head = x.kind === 'decision' ? '결정 필요' : '작업 끝남' + (x.secs >= 60 ? ` (${Math.round(x.secs / 60)}분)` : '');
-  return { head, body: (x.text || '').replace(/\s+/g, ' ').slice(0, 220) };
+  return { head: '결정 필요', body: (x.text || '').replace(/\s+/g, ' ').slice(0, 220) };
 }
 function openNoti(x) {
   api('/api/notifications/read', { method: 'POST', body: { ids: [x.id] } }).then(pollEvents).catch(() => {});
@@ -621,14 +714,13 @@ function toast(x) {
   const t = notiItem(x, 'div'); t.classList.add('toast');
   t.addEventListener('click', () => { openNoti(x); t.remove(); });
   $('toasts').append(t);
-  setTimeout(() => t.remove(), x.kind === 'decision' ? 30000 : 10000);
+  setTimeout(() => t.remove(), 30000);
 }
 let audioCtx = null;
-function beep(urgent) {
+function beep() {
   try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    const tones = urgent ? [880, 660, 880] : [660, 880];
-    tones.forEach((f, i) => {
+    [880, 660, 880].forEach((f, i) => {
       const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t0 = audioCtx.currentTime + i * 0.16;
       o.frequency.value = f; g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.15, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.14);
       o.connect(g).connect(audioCtx.destination); o.start(t0); o.stop(t0 + 0.15);
@@ -642,9 +734,15 @@ async function pollEvents() {
   if (ev.lastId !== null) {
     const fresh = d.items.filter((x) => x.id > ev.lastId && !x.read).reverse();
     fresh.slice(-4).forEach(toast);
-    if (fresh.length) beep(fresh.some((x) => x.kind === 'decision'));
+    if (fresh.length) beep();
   }
   ev.lastId = Math.max(ev.lastId || 0, maxId);
+  const stateErr = d.state_error || null;
+  if (stateErr !== ev.stateErr) {  // only on change, so a dismissed banner stays dismissed
+    ev.stateErr = stateErr;
+    setBanner('state', stateErr ? `메모·서버·진행상태 파일을 읽지 못했습니다. 고칠 때까지 값이 비어 보일 수 있고 저장되지 않습니다. (${stateErr})` : null, 'err');
+    if (!stateErr) { loadBoard(); if (state.doneLoaded) loadDone(); }
+  }
   ev.items = d.items; ev.unread = d.unread; renderBell();
   if (ev.rev !== null && d.rev !== ev.rev) {
     loadBoard();
@@ -673,8 +771,12 @@ function init() {
   $('f-reset').addEventListener('click', () => { $('f-text').value = ''; $('f-server').value = ''; $('f-progress').value = ''; $('f-version').value = ''; if (state.boardLoaded) renderBoard(); });
   for (const id of ['d-text', 'd-year', 'd-type', 'd-res']) $(id).addEventListener('input', renderDone);
   window.addEventListener('hashchange', onHash);
-  window.addEventListener('beforeunload', () => { for (const [key, d] of doneSaves) if (d.dirty && !d.inflight) { try { fetch(`/api/issues/${encodeURIComponent(key)}/meta`, { method: 'PUT', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ memo: d.issue.memo || '' }) }); } catch (_) { /* ignore */ } } });
-  window.addEventListener('beforeunload', () => { for (const c of state.cards.values()) if (c.dirty && !c.inflight) { try { fetch(`/api/issues/${encodeURIComponent(c.key)}/meta`, { method: 'PUT', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ memo: c.memo.value }) }); } catch (_) { /* ignore */ } } });
+  window.addEventListener('beforeunload', () => { for (const [key, d] of doneSaves) if (d.dirty && !d.inflight && !d.conflict) { d.sent = d.issue.memo || ''; try { fetch(`/api/issues/${encodeURIComponent(key)}/meta`, { method: 'PUT', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ memo: d.issue.memo || '', base_memo: d.base || '' }) }); } catch (_) { /* ignore */ } } });
+  window.addEventListener('beforeunload', () => { for (const c of state.cards.values()) if (c.dirty && !c.inflight && !c.conflict) { c.sent = c.memo.value; try { fetch(`/api/issues/${encodeURIComponent(c.key)}/meta`, { method: 'PUT', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ memo: c.memo.value, base_memo: c.base }) }); } catch (_) { /* ignore */ } } });
+  window.addEventListener('beforeunload', (e) => { // text not known to be saved (just typed, failed or in conflict)
+    if ([...doneSaves.values(), ...state.cards.values()].some((x) => x.conflict || x.dirty)) { e.preventDefault(); e.returnValue = ''; }
+  });
+  $('btn-unpin').addEventListener('click', releasePins);
   $('btn-bell').addEventListener('click', (e) => { e.stopPropagation(); togglePanel(); });
   $('noti-readall').addEventListener('click', (e) => { e.stopPropagation(); api('/api/notifications/read', { method: 'POST', body: { all: true } }).then(pollEvents).catch(() => {}); });
   document.addEventListener('click', (e) => { if (!$('noti-panel').hidden && !$('noti-panel').contains(e.target)) togglePanel(false); });

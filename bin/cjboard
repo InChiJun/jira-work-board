@@ -475,7 +475,8 @@ def hook_payload(inp):
         wait_flag(inp, "set")
     if ev in ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"):
         if ev == "Stop":
-            body["text"] = (inp.get("last_assistant_message") or "")[:1500]
+            msg = inp.get("last_assistant_message") or ""
+            body["text"], body["tail"] = msg[:1500], msg[-400:]
     elif ev == "Notification":
         body["ntype"] = inp.get("notification_type") or ""
         if body["ntype"] not in DECISION_NTYPES:

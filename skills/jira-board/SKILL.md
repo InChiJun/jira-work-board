@@ -43,8 +43,8 @@ Global: `--url` / `CJBOARD_URL` (default `http://127.0.0.1:8790`; other servers:
 
 ## Working on an issue (sessions on chijun1–4)
 Claude Code hooks (`cjboard hook`, async) already report every session to the board: the session title's issue key links
-the session to the card, sets the card's server (chijunN → sshN), notifies the user when a turn ends or a decision is
-needed, and detects `gh pr create` (→ PR 리뷰), a `/run ...` comment via `gh` (→ CI 테스트중) and `wt note "..."`
+the session to the card, sets the card's server (chijunN → sshN), notifies the user when a decision is
+needed (including a final answer that ends with a question), logs every finished turn under the memo, and detects `gh pr create` (→ PR 리뷰), a `/run ...` comment via `gh` (→ CI 테스트중) and `wt note "..."`
 (→ 자동 기록). GitHub open PR / gha-ci state also drives the stage. So you do **not** need to set server/progress yourself.
 
 What you should add: when the session's issue reaches a milestone, one short Korean line, e.g.

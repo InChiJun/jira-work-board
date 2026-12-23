@@ -207,7 +207,7 @@ def get_done():
         m = state.get(i["key"], {})
         issues.append(dict(i, server=m.get("server", ""), progress=m.get("progress", ""),
                            memo=m.get("memo", ""), meta_updated_at=m.get("updated_at"),
-                           auto_log=(m.get("auto_log") or [])[-5:]))
+                           auto_log=m.get("auto_log") or []))
     err = last_error["done"]
     return {"fetched_at": cache.get("fetched_at"), "source_ok": err is None, "error": err,
             "state_error": state_err, "issues": issues}
@@ -243,7 +243,7 @@ def get_board():
         issues.append(dict(i, server=m.get("server", ""), progress=prog, progress_src=prog_src,
                            server_src=src_of(m, "server"),
                            memo=m.get("memo", ""), meta_updated_at=m.get("updated_at"),
-                           auto_log=(m.get("auto_log") or [])[-5:],
+                           auto_log=m.get("auto_log") or [],
                            sessions=[x for x in sessions if x.get("key") == i["key"]]))
     return {"fetched_at": cache.get("fetched_at"), "source_ok": ok, "error": err, "state_error": state_err,
             "columns": COLUMNS, "issues": issues}
@@ -432,6 +432,13 @@ class StateError(Exception):
     pass
 
 
+class MemoConflict(Exception):
+    """The memo changed since the caller read it; .memo is what is stored now."""
+    def __init__(self, memo):
+        Exception.__init__(self, "memo changed elsewhere")
+        self.memo = memo
+
+
 def read_state_strict():
     """Like read_json, but never lets a save overwrite an unreadable/corrupt state file."""
     try:
@@ -504,12 +511,14 @@ def save_meta(key, body):
         raise ValueError("body must be a JSON object")
     if not body:
         raise ValueError("no fields")
-    unknown = set(body) - {"server", "progress", "memo", "append_memo"}
+    unknown = set(body) - {"server", "progress", "memo", "append_memo", "base_memo"}
     if unknown:
         raise ValueError("unknown field(s): " + ", ".join(sorted(unknown)))
     if "memo" in body and "append_memo" in body:
         raise ValueError("use memo or append_memo, not both")
-    for f in ("server", "progress", "memo", "append_memo"):
+    if "base_memo" in body and "memo" not in body:
+        raise ValueError("base_memo needs memo")
+    for f in ("server", "progress", "memo", "append_memo", "base_memo"):
         if f in body and not isinstance(body[f], str):
             raise ValueError(f + " must be a string")
     if "server" in body and len(body["server"]) > 32:
@@ -524,9 +533,12 @@ def save_meta(key, body):
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
             state = read_state_strict()
-            daily_backup(state)
             m = dict(state.get(key, {"server": "", "progress": "", "memo": ""}))
-            m.update({k: body[k] for k in body if k != "append_memo"})
+            # compared by content, not updated_at: automation bumps updated_at without touching the memo
+            if "base_memo" in body and m.get("memo", "") not in (body["base_memo"], body["memo"]):
+                raise MemoConflict(m.get("memo", ""))
+            daily_backup(state)
+            m.update({k: body[k] for k in body if k not in ("append_memo", "base_memo")})
             if "server" in body:  # picked by hand: automation leaves it alone until cleared
                 m["server_src"] = "manual" if body["server"] else ""
             if "progress" in body:
@@ -546,10 +558,32 @@ def save_meta(key, body):
     return m
 
 
+def release_pins(keys):
+    """Hand server/progress values picked by hand back to automation. The values stay until newer evidence comes."""
+    if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and KEY_RE.match(k) for k in keys):
+        raise ValueError("keys must be a non-empty list of issue keys")
+    released = []
+
+    def fn(state):
+        for key in sorted(set(keys)):
+            m = state.get(key)
+            if not isinstance(m, dict):
+                continue
+            pinned = [f for f in ("server", "progress") if src_of(m, f) == "manual"]
+            if pinned:
+                state[key] = dict(m, updated_at=now(), **{f + "_src": "auto" for f in pinned})
+                released.append(key)
+        return bool(released)
+
+    if mutate_state(fn):
+        bump()
+    return {"ok": True, "released": released}
+
+
 # ---------- automation: Claude session hooks, auto fields, notifications ----------
 TOKEN = ""  # CJBOARD_TOKEN; required by /api/hook and /api/issues/<KEY>/auto when set
 STAGE_ORDER = {"": 0, "analysis_impl": 1, "pr_review": 2, "ci_test": 3}
-AUTO_LOG_KEEP = 30
+AUTO_LOG_KEEP = 30  # per kind, so frequent turn entries never push out milestones
 NOTI_KEEP = 300
 SESSION_KEEP_SECS = 7 * 86400
 SESSION_ACTIVE_SECS = 24 * 3600
@@ -682,7 +716,45 @@ def mutate_state(fn):
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
-def auto_update(key, server=None, progress=None, note=None, host="", progress_if_empty=False):
+def trim_log(lg):
+    turns = [x for x in lg if x.get("kind") == "turn"][-AUTO_LOG_KEEP:]
+    marks = [x for x in lg if x.get("kind") != "turn"][-AUTO_LOG_KEEP:]
+    keep = {id(x) for x in turns + marks}
+    return [x for x in lg if id(x) in keep]
+
+
+def turn_summary(text, secs):
+    """First sentence-like line of a turn's final answer, without markdown, for the card's log."""
+    line, heading, fenced = "", "", False
+    for raw in text.splitlines():
+        if raw.strip().startswith("```"):
+            fenced = not fenced
+            continue
+        s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", raw)
+        s = re.sub(r"\*\*|__|`", "", s)
+        s = re.sub(r"^\s*(?:#+|>|[-*]|\d+\.)\s+", "", s).strip()
+        if not s or fenced or s.startswith("|") or not re.search(r"\w", s):
+            continue
+        if raw.lstrip().startswith("#"):  # "## 결과" says nothing by itself; only a fallback
+            heading = heading or s
+            continue
+        line = s
+        break
+    line = line or heading
+    if len(line) > 200:
+        line = line[:199] + "…"
+    took = " (%d분)" % round(secs / 60.0) if secs and secs >= 60 else ""
+    return (line or "턴 종료") + took
+
+
+def closing_question(tail):
+    """Last line of a turn's final answer when it asks the user something, else ''."""
+    lines = [x.strip().strip("*_`> ") for x in tail.splitlines() if x.strip()]
+    # the "?" may be followed by quotes, markdown or a short parenthetical such as "(A/B)"
+    return lines[-1] if lines and re.search("[?\uff1f][\"'\u201d\u2019*_`)\\s]*(\\([^()]{0,40}\\))?$", lines[-1]) else ""
+
+
+def auto_update(key, server=None, progress=None, note=None, host="", progress_if_empty=False, kind=None):
     """Fields filled in automatically (session hooks, `cjboard note`). Never touches the memo, and never
     overrides a server/progress the user picked by hand."""
     if progress is not None and progress not in STAGE_ORDER:
@@ -705,8 +777,8 @@ def auto_update(key, server=None, progress=None, note=None, host="", progress_if
             changed = True
         if note:
             lg = list(m.get("auto_log") or [])
-            lg.append({"at": now(), "host": host[:40], "text": note})
-            m["auto_log"] = lg[-AUTO_LOG_KEEP:]
+            lg.append(dict({"at": now(), "host": host[:40], "text": note}, **({"kind": kind} if kind else {})))
+            m["auto_log"] = trim_log(lg)
             changed = True
         if changed:
             m["updated_at"] = now()
@@ -768,8 +840,9 @@ def active_sessions():
 def get_events():
     d = read_json(NOTI_FILE, {})
     items = d.get("items") if isinstance(d, dict) else None
-    items = [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
-    return {"rev": _rev[0], "unread": sum(1 for x in items if not x.get("read")),
+    # decisions only: finished turns go to the card's log ("done" items are left over from older versions)
+    items = [x for x in items if isinstance(x, dict) and x.get("kind") == "decision"] if isinstance(items, list) else []
+    return {"state_error": read_state_for_view()[1], "rev": _rev[0], "unread": sum(1 for x in items if not x.get("read")),
             "items": list(reversed(items[-50:])), "sessions": active_sessions()}
 
 
@@ -804,11 +877,13 @@ def handle_hook(b):
     if not sid:
         raise ValueError("session_id required")
     title, cwd, text = s_(b, "title", 200), s_(b, "cwd", 300), s_(b, "text", 1500)
+    # clients from before `tail` cut text at 1500 characters, so a full-length text has no reliable end
+    question = closing_question(s_(b, "tail", 400) or (text if len(text) < 1500 else "")) if ev == "Stop" else ""
     ntype, action, note = s_(b, "ntype", 40), s_(b, "action", 20), s_(b, "note", 300)
     if action and action not in HOOK_ACTIONS:
         raise ValueError("unknown action")
     known = known_keys()
-    decision = ev == "Ask" or (ev == "Notification" and ntype in DECISION_NTYPES)
+    decision = bool(question) or ev == "Ask" or (ev == "Notification" and ntype in DECISION_NTYPES)
     ts, t = time.time(), now()
 
     def fn(d):
@@ -823,10 +898,10 @@ def handle_hook(b):
         prev_turn = s.get("turn_ts")
         if ev == "UserPromptSubmit":
             s["state"], s["turn_ts"] = "working", ts
-        elif ev in ("Stop", "SessionStart"):
-            s["state"] = "idle"
         elif decision:
             s["state"] = "waiting"
+        elif ev in ("Stop", "SessionStart"):
+            s["state"] = "idle"
         elif ev == "SessionEnd":
             s["state"] = "ended"
         elif s.get("state") == "waiting":  # the user answered / approved and the turn goes on
@@ -840,13 +915,11 @@ def handle_hook(b):
     bump()
     key = s.get("key")
     base = {"session_id": sid, "host": host, "server": s["server"], "title": s["title"], "key": key}
-    if ev == "Stop" and key:
-        dur = int(ts - s["prev_turn"]) if s.get("prev_turn") else None
-        add_notification(dict(base, kind="done", text=text, secs=dur))
-        if (cache_age("prs") or 1e9) > 300:
-            schedule_refresh("prs", 5)
-    elif decision:
-        add_notification(dict(base, kind="decision", text=text or ntype), dedupe_secs=60)
+    if decision:
+        add_notification(dict(base, kind="decision", text=question or text or ntype),
+                         dedupe_secs=0 if question else 60)  # AskUserQuestion also raises a permission prompt
+    if ev == "Stop" and key and (cache_age("prs") or 1e9) > 300:
+        schedule_refresh("prs", 5)
     if key and key in known and ev != "SessionEnd":
         srv = s["server"]
         if action == "pr_create":
@@ -857,6 +930,9 @@ def handle_hook(b):
             schedule_refresh("prs", 120)
         elif action == "note":
             auto_update(key, server=srv, note=note, host=host)
+        elif ev == "Stop":
+            dur = int(ts - s["prev_turn"]) if s.get("prev_turn") else None
+            auto_update(key, server=srv, note=turn_summary(text, dur), host=host, kind="turn")
         elif ev == "UserPromptSubmit" and not github_stage(read_json(os.path.join(CACHE, "prs.json"), {}), key):
             auto_update(key, server=srv, progress="analysis_impl", host=host, progress_if_empty=True)
         else:
@@ -974,6 +1050,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": "invalid issue key"})
         try:
             return self.send_json(200, save_meta(key, self.body()))
+        except MemoConflict as e:
+            return self.send_json(409, {"error": str(e), "memo": e.memo})
         except StateError as e:
             return self.send_json(500, {"error": str(e)})
         except (ValueError, UnicodeDecodeError) as e:
@@ -1020,6 +1098,8 @@ class H(BaseHTTPRequestHandler):
                     key, server=b.get("server") or (server_for_host(host) if host else None),
                     progress=b.get("progress") or None, note=b.get("note"), host=host)}
             return self.write_call(auto)
+        if p == "/api/pins/release":
+            return self.write_call(lambda b: release_pins(b.get("keys")))
         if p == "/api/notifications/read":
             def rd(b):
                 ids = b.get("ids") or []
