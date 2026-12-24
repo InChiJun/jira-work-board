@@ -105,7 +105,8 @@ action `pr_create` (`gh pr create`), `run_all` (`gh` + `/run ...`) or `note` (`w
   tc_ok|tc_none|run_ok|run_bad|force_draft (verified; the last three need run all finished on the current commits).
   Source / testcase edits in a session report implement / tc_review by themselves.
 - My open PRs and their TC PRs are re-read every 10 min (`mine`), the rest with `--auto-refresh`.
-- `data/sessions.json` (7 days), `data/notifications.json` (last 300). `GET /api/events` → `{rev, unread, items, sessions}`;
+- `data/sessions.json` (7 days), `data/notifications.json` (last 300). `GET /api/events` → `{version, rev, unread, items, sessions}` (a changed
+  `version` makes an open page reload itself once nothing is being typed or read);
   the page polls it every 10 s and reloads when `rev` changes. `POST /api/notifications/read {ids|all}`.
   `POST /api/issues/<KEY>/auto {note?, server?, host?}` (= `cjboard note`).
 - Notifications: decisions (AskUserQuestion, permission or input prompts, a final answer that ends with a question; the

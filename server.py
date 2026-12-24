@@ -1094,7 +1094,7 @@ def get_events():
     items = d.get("items") if isinstance(d, dict) else None
     # decisions only: finished turns go to the card's log ("done" items are left over from older versions)
     items = [x for x in items if isinstance(x, dict) and x.get("kind") in ("decision", "alert")] if isinstance(items, list) else []
-    return {"state_error": read_state_for_view()[1], "rev": _rev[0], "unread": sum(1 for x in items if not x.get("read")),
+    return {"version": VERSION, "state_error": read_state_for_view()[1], "rev": _rev[0], "unread": sum(1 for x in items if not x.get("read")),
             "items": list(reversed(items[-50:])), "sessions": active_sessions()}
 
 

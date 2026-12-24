@@ -739,9 +739,22 @@ function renderWaiting(sessions) {
       el('button', { type: 'button', class: 'w-x', text: '×', 'aria-label': '이 대기 표시 지우기', title: '이 대기 표시 지우기', onclick: () => api('/api/sessions/dismiss', { method: 'POST', body: { session_id: s.session_id } }).then(pollEvents).catch(() => {}) }));
   }));
 }
+// A new version was deployed: this tab still runs the old page. Reload, but never under something being typed or read.
+function busyTab() {
+  const a = document.activeElement;
+  return !!(chat.key || document.querySelector('dialog[open]') || (a && /^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName))
+    || [...doneSaves.values(), ...state.cards.values()].some((x) => x.dirty || x.inflight || x.pending || x.conflict));
+}
+function checkVersion(v) {
+  if (!ev.version) ev.version = v;
+  if (!v || v === ev.version) return;
+  if (busyTab()) setBanner('version', '새 버전이 배포됐습니다. 하던 일을 마치면 자동으로 새로고침합니다.');
+  else window.location.reload();
+}
 async function pollEvents() {
   let d;
   try { d = await api('/api/events'); } catch (_) { return; }
+  checkVersion(d.version);
   const maxId = d.items.reduce((m, x) => Math.max(m, x.id), 0);
   if (ev.lastId !== null) {
     const fresh = d.items.filter((x) => x.id > ev.lastId && !x.read).reverse();
