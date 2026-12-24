@@ -120,12 +120,15 @@ action `pr_create` (`gh pr create`), `run_all` (`gh` + `/run ...`) or `note` (`w
 CBRD issues that enter the ANALYSIS column are worked on by a Claude background session, up to "PR 리뷰 준비 완료", and woken
 later for reviews and CI. `autopilot.py` (board side) decides; `agent.py` (`cjboard agent <op>`, JSON over ssh) acts on the
 server that holds the session; `autopilot.md` is the rule text given to the session.
-- `data/autopilot.json` `{enabled, limit, trial, jobs: {KEY: {state, host, sid, id, tree, outbox, sent, idle_since, view, ...}}}`.
+- `data/autopilot.json` `{enabled, limit, jobs: {KEY: {state, host, sid, id, tree, outbox, sent, idle_since, view, ...}}}`.
   state: queued → starting → running → done, or paused / error. Off by default.
 - While on, JIRA is re-read every 10 min.
 - Assignment: not when the user already has a session on the issue (24 h); server with the fewest autopilot issues, then
-  sessions. chijun1–4 share one machine, so the limits are global: `limit` issues before review (default 4; 1 while `trial`,
-  i.e. until the first issue has reached review) and 40 GB free disk.
+  sessions. chijun1–4 share one machine, so the limits are global: `limit` issues before review (default 4)
+  and 40 GB free disk. An issue waiting for the plan approval keeps its slot.
+- Approval (2026-12-24): after the analysis the session reports the problem and the plan and ends with a question; it implements
+  only after the user's answer. Nudges during the analysis repeat this. `agent push` is refused while the user has written
+  nothing in the session (record `approval`); whether the answer was a yes is left to the session.
 - Start: worktree `~/worktrees/KEY`, branch KEY from `upstream/develop`; an existing folder or branch is never touched
   (state error + alert). Worktrees of the trusted engine clone need no trust prompt.
 - Delivering a message = `claude stop`, wait until the process is gone, `claude --bg --resume SID -- TEXT` (resuming a live

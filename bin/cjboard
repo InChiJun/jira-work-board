@@ -425,8 +425,8 @@ def cmd_auto(a):
     r = call(a, "POST" if body else "GET", "/api/autopilot", body or None)
     if a.json:
         return dump(r)
-    print("자동 배분 %s, 동시 %d건%s, 웹 비밀번호 %s" % ("켜짐" if r["enabled"] else "꺼짐", r["limit"],
-          " (첫 이슈가 리뷰 단계에 갈 때까지 1건)" if r["trial"] else "", "있음" if r["has_password"] else "없음 (cjboard passwd)"))
+    print("자동 배분 %s, 동시 %d건, 웹 비밀번호 %s" % ("켜짐" if r["enabled"] else "꺼짐", r["limit"],
+          "있음" if r["has_password"] else "없음 (cjboard passwd)"))
     for i in call(a, "GET", "/api/board")["issues"]:
         j = i.get("autopilot")
         if j:

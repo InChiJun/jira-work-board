@@ -785,7 +785,7 @@ function paintAutoSwitch() {
   const a = state.board && state.board.autopilot, b = $('btn-auto');
   if (!a) return;
   b.setAttribute('aria-pressed', String(a.enabled));
-  b.textContent = a.enabled ? `자동 배분 켜짐 · ${a.trial ? 1 : a.limit}건` : '자동 배분 꺼짐';
+  b.textContent = a.enabled ? `자동 배분 켜짐 · ${a.limit}건` : '자동 배분 꺼짐';
 }
 // Asks for the password when the server wants a login, then repeats the request once.
 async function autoCall(path, opts) {

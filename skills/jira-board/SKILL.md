@@ -65,7 +65,7 @@ set server/progress yourself. Report only what the board cannot see:
   The board drops them when newer commits arrive, so check and report again. `run_ok` is refused while CI is unfinished.
 - Create PRs as draft without reviewers. This table gives no permission by itself: pushing, creating a PR, `/run`, comments,
   reviewers and leaving draft still need the user's go-ahead as before. Exception: a session started by the autopilot
-  (its first message starts with `[보드]`) follows `cjboard agent rules`.
+  (its first message starts with `[보드]`) follows `cjboard agent rules`: it asks for approval of the plan after the analysis, then does these on its own.
 - Other milestones: `cjboard note KEY "<one short Korean line>"`. No per-step chatter, no secrets. If `cjboard` is missing or
   the board is down, skip silently.
 

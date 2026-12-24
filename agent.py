@@ -145,14 +145,14 @@ def op_start(b):
             sh(["git", "-C", ENGINE, "worktree", "add", "-q", "--no-track", "-b", key, tree, "upstream/develop"], timeout=300)
         x = next((x for x in agents() if x.get("cwd") == tree and x.get("kind") == "background"), None)
         if x:  # started before, but the answer was lost
-            return record(key, {"tree": tree, "sid": x["sessionId"], "id": x["id"]})
+            return record(key, {"tree": tree, "sid": x["sessionId"], "id": x["id"], "approval": True})
         out = sh(["claude", "--bg", "-n", key + " 자동", "--permission-mode", "auto", "--allowedTools"] + ALLOW
                  + ["--disallowedTools"] + DENY + ["--", b["text"]], cwd=tree, timeout=120)
         m = re.search(r"backgrounded \S+ ([0-9a-f]+)", out)
         x = next((x for x in agents() if m and x.get("id") == m.group(1)), None)
         if not x:
             raise AgentError("세션이 열리지 않았습니다: " + out.strip()[-300:])
-        return record(key, {"tree": tree, "sid": x["sessionId"], "id": x["id"]})
+        return record(key, {"tree": tree, "sid": x["sessionId"], "id": x["id"], "approval": True})
 
 
 def op_send(b):
@@ -210,7 +210,7 @@ def op_finish(b):
 # ---------- transcript ----------
 def parse_line(d):
     """Transcript entry -> chat messages [{role: user|board|agent|tool, text, at}]"""
-    if d.get("isMeta") or d.get("isSidechain") or d.get("type") not in ("user", "assistant"):
+    if d.get("isMeta") or d.get("isSidechain") or d.get("isCompactSummary") or d.get("type") not in ("user", "assistant"):
         return []
     c, at, out = (d.get("message") or {}).get("content"), d.get("timestamp"), []
     for x in [{"type": "text", "text": c}] if isinstance(c, str) else c if isinstance(c, list) else []:
@@ -227,14 +227,30 @@ def parse_line(d):
     return out
 
 
+def transcript(sid):
+    paths = glob.glob(os.path.join(HOME, ".claude/projects/*/%s.jsonl" % sid))
+    return max(paths, key=os.path.getmtime) if paths else None
+
+
+def user_spoke(path):
+    """Whether the user has written anything in the session. Without it the plan cannot have been approved."""
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                if any(m["role"] == "user" for m in parse_line(json.loads(line))):
+                    return True
+            except (ValueError, AttributeError):
+                pass
+    return False
+
+
 def op_read(b):
     sid, off = b.get("sid") or "", max(0, int(b.get("offset") or 0))
     if not SID_RE.match(sid):
         raise AgentError("bad session id")
-    paths = glob.glob(os.path.join(HOME, ".claude/projects/*/%s.jsonl" % sid))
-    if not paths:
+    path = transcript(sid)
+    if not path:
         return {"offset": 0, "messages": []}
-    path = max(paths, key=os.path.getmtime)
     msgs = []
     with open(path, "rb") as f:
         if os.path.getsize(path) < off:
@@ -270,6 +286,11 @@ def own_tree(key):
 
 def act_push(a):
     tree = own_tree(a.key)
+    rec = record(a.key)
+    if rec.get("approval"):  # not set for issues started before this rule
+        path = transcript(rec["sid"])
+        if not path or not user_spoke(path):
+            raise AgentError("the user has not approved the plan yet: report it and ask (cjboard agent rules)")
     if git(tree, "rev-parse", "--abbrev-ref", "HEAD") != a.key:
         raise AgentError("the worktree must be on branch " + a.key)
     if not FORK_RE.search(git(tree, "remote", "get-url", "--push", "origin")):

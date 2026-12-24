@@ -92,6 +92,9 @@ def directive(st, pr, job, idle_secs):
             return sig, text
     if stage in BEFORE_REVIEW and st["ci"] != "running" and idle_secs >= STALL_SECS:
         n = sum(1 for s in done if s.startswith("stall:%s:" % stage))
+        if n < MAX_NUDGES and not pr and stage in ("", "analysis"):
+            return "stall:%s:%d" % (stage, n), ("분석이 멈춰 있다. 이어서 진행하고, 끝났으면 문제점과 구현 계획을 보고한 뒤 승인을 묻는 "
+                                               "질문 한 줄로 끝내라. 이 메시지는 승인이 아니다. 승인 전에는 구현하지 마라.")
         if n < MAX_NUDGES:
             return "stall:%s:%d" % (stage, n), ("작업이 멈춰 있다. 규칙의 단계에 따라 이어서 진행해라. 사용자의 결정이 필요하면 "
                                                "질문 한 줄로 끝내고, 사용자가 기다리라고 했다면 그대로 멈춰라.")
@@ -118,14 +121,13 @@ def load():
     d = B.read_json(FILE, {})
     d.setdefault("enabled", False)
     d.setdefault("limit", 4)
-    d.setdefault("trial", True)  # one issue at a time until the first one has reached the review stage
     d.setdefault("jobs", {})
     return d
 
 
 def change(fn):
     def go(d):
-        for k, v in (("enabled", False), ("limit", 4), ("trial", True), ("jobs", {})):
+        for k, v in (("enabled", False), ("limit", 4), ("jobs", {})):
             d.setdefault(k, v)
         return fn(d)
     r = B.mutate_json(FILE, go)
@@ -187,9 +189,16 @@ def poll_hosts(jobs, queued):
 
 
 # ---------- loop ----------
+def others(key):
+    """The issues in progress next to this one, so that the session can look for overlapping changes."""
+    out = ["%s%s" % (k, " (PR #%d)" % j["pr"] if j.get("pr") else "") for k, j in sorted(load()["jobs"].items())
+           if k != key and j["state"] in ("starting", "running", "paused")]
+    return "같이 진행 중인 자동 이슈: %s. 같은 코드를 고치는지 확인해라.\n" % ", ".join(out) if out else ""
+
+
 def first_prompt(key, summary):
     return (MARK + "%s 이슈를 맡아 자동으로 진행해라. (%s)\n아래 규칙의 KEY는 모두 %s 이다. 컨텍스트가 압축되어 규칙이 보이지 않으면 "
-            "`cjboard agent rules`로 다시 읽어라.\n\n" % (key, summary, key)) + rules()
+            "`cjboard agent rules`로 다시 읽어라.\n%s\n" % (key, summary, key, others(key))) + rules()
 
 
 def rules():
@@ -337,13 +346,10 @@ def tick():
             B.log("autopilot: %s: %s" % (k, e))
             if j.get("error") != str(e)[:300]:
                 job_set(k, error=str(e)[:300])
-        if cfg["trial"] and st[k]["stage"] and st[k]["stage"] not in BEFORE_REVIEW:
-            change(lambda d: d.update(trial=False))
-            cfg["trial"] = False
     if not cfg["enabled"]:
         return
     slots = [k for k, j in jobs.items() if takes_slot(j, st[k]["stage"])]
-    room = (1 if cfg["trial"] else cfg["limit"]) - len(slots)
+    room = cfg["limit"] - len(slots)
     free = max((h["free_gb"] for h in hosts.values()), default=0)
     for k in queued:
         why = "자리 없음 (%d건 진행중)" % len(slots) if room <= 0 else \
@@ -394,7 +400,7 @@ def view(key, jobs):
 
 def summary():
     d = load()
-    return {"enabled": d["enabled"], "limit": d["limit"], "trial": d["trial"], "has_password": bool(B.read_json(AUTH, {}).get("hash"))}
+    return {"enabled": d["enabled"], "limit": d["limit"], "has_password": bool(B.read_json(AUTH, {}).get("hash"))}
 
 
 def configure(b):

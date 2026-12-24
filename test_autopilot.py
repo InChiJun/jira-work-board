@@ -72,6 +72,8 @@ eq("tool results hidden", lines("user", [{"type": "tool_result", "content": "x"}
 eq("subagent hidden", lines("assistant", [{"type": "text", "text": "x"}], isSidechain=True), [])
 eq("tool line", lines("assistant", [{"type": "tool_use", "name": "Bash", "input": {"command": "ls", "description": "List"}}]), [("tool", "Bash List")])
 eq("resume filler hidden", lines("assistant", [{"type": "text", "text": "No response requested."}]), [])
+eq("compaction summary hidden", lines("user", "This session is being continued", isCompactSummary=True), [])
+eq("analysis nudge asks for the approval", "승인 전에는" in ap.directive({"stage": "analysis", "ci": "", "todo": ""}, None, {}, 1000)[1], True)
 eq("fork url", [bool(agent.FORK_RE.search(u)) for u in ("git@github.com:InChiJun/cubrid.git", "https://github.com/CUBRID/cubrid.git")], [True, False])
 
 # ---------- the whole loop, with the servers faked ----------
@@ -129,6 +131,7 @@ prs()
 eq("off: nothing", (ticks(), job()), ([], None))
 ap.configure({"enabled": True})
 prs([dict(ENG, jira_key="CBRD-2")])
+ap.configure({"limit": 1})
 eq("starts one", ticks(), ["start"])
 eq("not the issue with an open PR", sorted(ap.load()["jobs"]), [K])
 eq("running", job()["state"], "running")
@@ -167,10 +170,31 @@ eq("stale start does not override a pause", ap.job_set(K, was="queued", state="s
 ap.change(lambda d: d["jobs"].clear())
 put("jira.json", {"issues": [dict(issue(K), summary="x"), dict(issue("CBRD-2"), summary="y")]})
 prs()
+ap.configure({"limit": 4})
 world["issues"] = {("chijun3", K): "ours", ("chijun2", "CBRD-2"): "taken"}
-ap.change(lambda d: d.update(trial=False))
 eq("restart: back to its server; the user's work is left alone",
    (ticks(), job()["host"], ap.load()["jobs"]["CBRD-2"]["state"]), (["start"], "chijun3", "error"))
+eq("told about the other issues", (K in ap.first_prompt("CBRD-9", "z"), K in ap.others(K)), (True, False))
+
+
+def said(*texts):
+    p = os.path.join(tmp, "t.jsonl")
+    with open(p, "w") as f:
+        for t in texts:
+            f.write(json.dumps({"type": "user", "message": {"content": t}}) + "\n")
+    return agent.user_spoke(p)
+
+
+eq("only the board has written", said("[보드] 맡아라", "<task-notification>x</task-notification>", "[보드] 이어서"), False)
+eq("the user has written", said("[보드] 맡아라", "응"), True)
+agent.own_tree, agent.transcript = lambda k: "/t", lambda sid: os.path.join(tmp, "t.jsonl")
+agent.record = lambda k: {"sid": SID, "approval": True}
+said("[보드] 맡아라")
+try:
+    agent.act_push(type("A", (), {"key": K}))
+    eq("push before the approval", "allowed", "refused")
+except agent.AgentError as e:
+    eq("push before the approval", "approved" in str(e), True)
 shutil.rmtree(tmp)
 print("test_autopilot: %s" % ("%d failed" % len(bad) if bad else "ok"))
 raise SystemExit(1 if bad else 0)
