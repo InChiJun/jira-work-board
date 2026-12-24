@@ -138,12 +138,13 @@ function buildCard(issue) {
   c.srvSrc = el('span', { class: 'src' });
   c.progSrc = el('span', { class: 'src' });
   c.sess = el('div', { class: 'sess' });
+  c.stage = el('div', { class: 'stage' });
   c.autolog = el('ul', { class: 'autolog', 'aria-label': '작업 로그' });
   c.logMore = el('button', { type: 'button', class: 'more', 'aria-expanded': 'false', onclick: () => { c.logOpen = !c.logOpen; paintLog(c); } });
   c.steps = STEPS.map(([val, label], idx) => {
-    const b = el('button', { type: 'button', class: 'step', text: label, 'aria-pressed': 'false', title: '누르면 직접 지정(고정), 고정된 단계를 다시 누르면 자동으로 복귀' });
+    const b = el('button', { type: 'button', class: 'step', text: label, 'aria-pressed': 'false', title: '누르면 직접 지정. 다음 단계로 바뀌면 자동으로 돌아갑니다' });
     b.addEventListener('click', () => {
-      // a click locks the stage by hand; clicking the locked stage again releases it back to automatic
+      // a click holds until the computed stage changes; clicking it again releases it at once
       const next = c.issue.progress === val && c.issue.progress_src === 'manual' ? '' : val;
       const prev = c.issue.progress, prevSrc = c.issue.progress_src;
       c.issue.progress = next; c.issue.progress_src = next ? 'manual' : ''; paintSteps(c); paintSrc(c);
@@ -171,7 +172,7 @@ function buildCard(issue) {
     el('div', { class: 'row' }, el('label', { for: `srv-${issue.key}`, text: '서버' }), c.server, c.srvSrc),
     el('div', { class: 'row', role: 'group', 'aria-label': '진행상태' }, el('span', { class: 'lbl', text: '진행' }), el('div', { class: 'stepper' }, ...c.steps), c.progSrc),
     c.sess,
-    el('div', { class: 'memo' }, el('div', { class: 'memo-head' }, el('span', { class: 'lbl', text: '메모' }), c.save), c.memo, c.conf),
+    el('div', { class: 'memo' }, el('div', { class: 'memo-head' }, el('span', { class: 'lbl', text: '메모' }), c.save), c.stage, c.memo, c.conf),
     c.autolog, c.logMore,
     c.chips);
   return c;
@@ -180,10 +181,10 @@ function paintSrc(c) {
   const i = c.issue, ss = i.server ? i.server_src : '', ps = i.progress ? i.progress_src : '';
   c.srvSrc.textContent = ss === 'manual' ? '직접' : ss === 'auto' ? '자동' : '';
   c.srvSrc.className = 'src' + (ss === 'manual' ? ' manual' : '');
-  c.srvSrc.title = ss === 'manual' ? '직접 지정 — 미지정으로 바꾸면 세션 기준 자동 반영' : ss === 'auto' ? 'Claude 세션 제목의 이슈 키로 자동 반영' : '';
+  c.srvSrc.title = ss === 'manual' ? '직접 지정 — 세션에서 이 이슈를 다시 작업하면 그 서버로 바뀜' : ss === 'auto' ? 'Claude 세션 제목의 이슈 키로 자동 반영' : '';
   c.progSrc.textContent = SRC_LABEL[ps] || '';
   c.progSrc.className = 'src' + (ps === 'manual' ? ' manual' : '');
-  c.progSrc.title = ps === 'manual' ? '직접 지정 — 같은 단계를 다시 누르면 자동으로 복귀' : ps === 'github' ? 'GitHub PR/CI 상태로 자동 판단' : ps === 'auto' ? '세션이 보고했거나 고정을 푼 값 — 새 상태가 오면 자동으로 바뀜' : '';
+  c.progSrc.title = ps === 'manual' ? '직접 지정 — 단계가 바뀌면 자동으로 돌아감 (다시 누르면 바로 복귀)' : ps === 'github' ? 'GitHub PR/CI 상태로 자동 판단' : ps === 'auto' ? 'Claude 세션이 보고' : '';
 }
 function paintSessions(c) {
   const list = c.issue.sessions || [];
@@ -249,6 +250,10 @@ function updateCard(c, issue) {
   if (srv && ![...c.server.options].some((o) => o.value === srv)) c.server.append(el('option', { value: srv, text: srv }));
   if (document.activeElement !== c.server) c.server.value = srv;
   paintSteps(c); paintSrc(c); paintSessions(c);
+  c.stage.hidden = !issue.stage_label;
+  c.stage.className = `stage s-${issue.stage || ''}`;
+  c.stage.replaceChildren(el('b', { text: issue.stage_label || '' }), issue.stage_detail ? el('span', { text: issue.stage_detail }) : '');
+  c.root.classList.toggle('your-turn', issue.stage === 'review_ready' || issue.stage === 'merge_ready');
   syncMemo(c);
   requestAnimationFrame(() => fitTa(c.memo, 480));
   c.chips.replaceChildren();
@@ -368,21 +373,7 @@ function renderBoard() {
   });
   for (const [k, c] of state.cards) if (!seen.has(k)) { if (c.root.contains(document.activeElement) || c.conflict || c.dirty || c.inflight) continue; c.root.remove(); state.cards.delete(k); }
   $('count-total').textContent = `${shown} / ${b.issues.length}건`;
-  const n = pinnedKeys().length;
-  $('btn-unpin').textContent = `고정 해제 (${n})`; $('btn-unpin').hidden = !n;
 }
-// cards shown by the current filters whose server or stage was picked by hand
-function pinnedKeys() {
-  const f = filters();
-  return ((state.board && state.board.issues) || []).filter((i) => matches(i, f) && ((i.server && i.server_src === 'manual') || (i.progress && i.progress_src === 'manual'))).map((i) => i.key);
-}
-async function releasePins() {
-  const keys = pinnedKeys();
-  if (!keys.length || !window.confirm(`화면에 보이는 이슈 ${keys.length}건에서 직접 지정한 서버/진행상태의 고정을 풉니다.\n지금 값은 그대로 두고, 이후 세션과 GitHub 상태에 따라 자동으로 바뀝니다.`)) return;
-  try { await api('/api/pins/release', { method: 'POST', body: { keys } }); setBanner('unpin', null); } catch (e) { setBanner('unpin', '고정 해제 실패: ' + e.message, 'err'); }
-  loadBoard();
-}
-
 async function loadBoard() {
   const at = performance.now();
   try {
@@ -407,6 +398,10 @@ function indexPrs() {
       if (seen.has(id)) continue; seen.add(id);
       if (!state.prsByKey.has(pr.jira_key)) state.prsByKey.set(pr.jira_key, []);
       state.prsByKey.get(pr.jira_key).push({ pr, kind });
+      for (const tc of (kind === 'mine' && pr.tcs) || []) { // TC PRs are opened by a bot, so they are not in my_prs
+        const tid = `${pr.jira_key} ${tc.repo}#${tc.number}`;
+        if (tc.changed && !seen.has(tid)) { seen.add(tid); state.prsByKey.get(pr.jira_key).push({ pr: tc, kind }); }
+      }
     }
   }
 }
@@ -491,7 +486,7 @@ function renderFetched() {
   const box = $('fetched'); box.replaceChildren();
   const add = (l, iso) => box.append(el('div', {}, l + ' ', el('b', { text: iso ? fmtTime(iso) : '-' })));
   add('JIRA', state.board && state.board.fetched_at);
-  add('PR', state.prs && state.prs.fetched_at);
+  add('PR', state.prs && (state.prs.mine_at || state.prs.fetched_at));
 }
 function showView(v) {
   state.view = v;
@@ -674,15 +669,16 @@ function renderDone() {
 const ev = { stateErr: null, rev: null, lastId: null, items: [], unread: 0 };
 function notiLabel(x) { return `${x.server || hostServer(x.host)} · ${x.key || x.title || '세션'}`; }
 function notiText(x) {
-  return { head: '결정 필요', body: (x.text || '').replace(/\s+/g, ' ').slice(0, 220) };
+  return { head: x.head || '결정 필요', body: (x.text || '').replace(/\s+/g, ' ').slice(0, 220) };
+}
+function showCard(c) {
+  if (state.view !== 'board') location.hash = '#board';
+  setTimeout(() => { c.root.scrollIntoView({ block: 'center', behavior: 'smooth' }); c.root.classList.add('flash'); setTimeout(() => c.root.classList.remove('flash'), 1600); }, 60);
 }
 function openNoti(x) {
   api('/api/notifications/read', { method: 'POST', body: { ids: [x.id] } }).then(pollEvents).catch(() => {});
   const c = x.key && state.cards.get(x.key);
-  if (c) {
-    if (state.view !== 'board') location.hash = '#board';
-    setTimeout(() => { c.root.scrollIntoView({ block: 'center', behavior: 'smooth' }); c.root.classList.add('flash'); setTimeout(() => c.root.classList.remove('flash'), 1600); }, 60);
-  }
+  if (c) showCard(c);
   togglePanel(false);
 }
 function notiItem(x, tag) {
@@ -727,6 +723,17 @@ function beep() {
     });
   } catch (_) { /* audio blocked until the page gets a click */ }
 }
+// Every session that is stopped on a question, including those without a card on the board.
+function renderWaiting(sessions) {
+  const list = sessions.filter((s) => s.state === 'waiting');
+  $('waiting').hidden = !list.length;
+  $('waiting').replaceChildren(el('b', { text: `결정 대기 ${list.length}` }), ...list.map((s) => {
+    const c = s.key && state.cards.get(s.key);
+    return el('span', { class: 'w-item', title: `${s.title || ''}\n${s.ask || ''}`.trim() },
+      el('button', { type: 'button', class: 'w-go', disabled: !c, onclick: () => showCard(c) }, el('b', { text: `${s.server || s.host} · ${s.key || s.title || '세션'}` }), ' ' + (s.ask || '').replace(/\s+/g, ' ')),
+      el('button', { type: 'button', class: 'w-x', text: '×', 'aria-label': '이 대기 표시 지우기', title: '이 대기 표시 지우기', onclick: () => api('/api/sessions/dismiss', { method: 'POST', body: { session_id: s.session_id } }).then(pollEvents).catch(() => {}) }));
+  }));
+}
 async function pollEvents() {
   let d;
   try { d = await api('/api/events'); } catch (_) { return; }
@@ -743,7 +750,7 @@ async function pollEvents() {
     setBanner('state', stateErr ? `메모·서버·진행상태 파일을 읽지 못했습니다. 고칠 때까지 값이 비어 보일 수 있고 저장되지 않습니다. (${stateErr})` : null, 'err');
     if (!stateErr) { loadBoard(); if (state.doneLoaded) loadDone(); }
   }
-  ev.items = d.items; ev.unread = d.unread; renderBell();
+  ev.items = d.items; ev.unread = d.unread; renderBell(); renderWaiting(d.sessions || []);
   if (ev.rev !== null && d.rev !== ev.rev) {
     loadBoard();
     if (state.doneLoaded) {  // the done list is rebuilt on render: never under a memo being typed
@@ -776,7 +783,6 @@ function init() {
   window.addEventListener('beforeunload', (e) => { // text not known to be saved (just typed, failed or in conflict)
     if ([...doneSaves.values(), ...state.cards.values()].some((x) => x.conflict || x.dirty)) { e.preventDefault(); e.returnValue = ''; }
   });
-  $('btn-unpin').addEventListener('click', releasePins);
   $('btn-bell').addEventListener('click', (e) => { e.stopPropagation(); togglePanel(); });
   $('noti-readall').addEventListener('click', (e) => { e.stopPropagation(); api('/api/notifications/read', { method: 'POST', body: { all: true } }).then(pollEvents).catch(() => {}); });
   document.addEventListener('click', (e) => { if (!$('noti-panel').hidden && !$('noti-panel').contains(e.target)) togglePanel(false); });

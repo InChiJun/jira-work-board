@@ -89,7 +89,8 @@ info:
 	echo "skills=$(SKILLS)"
 
 test:
-	@python3 -m py_compile $(SRC)/server.py
+	@python3 -m py_compile $(SRC)/server.py $(SRC)/stages.py
+	python3 $(SRC)/test_stages.py
 	python3 - $(SRC)/bin/$(CLI) <<-'EOF'
 	import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")
 	EOF

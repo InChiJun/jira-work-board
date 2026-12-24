@@ -176,6 +176,10 @@ def dump(obj):
     print(json.dumps(obj, ensure_ascii=False, indent=1))
 
 
+def stage_text(i):
+    return " · ".join(x for x in (i.get("stage_label"), i.get("stage_detail")) if x)
+
+
 def meta_line(i):
     return "%s %s" % (pad(i.get("server") or "-", 6), pad(PROGRESS.get(i.get("progress") or "", i.get("progress")), 11))
 
@@ -247,6 +251,8 @@ def cmd_board(a):
             ver = ",".join(i.get("planned_versions") or []) or "-"
             print("  %-11s %-8s %s %s %s" % (i["key"], clip(i.get("status"), 8), meta_line(i), pad(clip(ver, 10), 10),
                                             clip(i.get("summary"), 70)))
+            if i.get("stage_label"):
+                print("  %11s 단계: %s" % ("", clip(stage_text(i), 90)))
             if i.get("memo"):
                 print("  %11s memo: %s" % ("", clip(i["memo"], 90)))
     return 0
@@ -282,7 +288,8 @@ def cmd_issue(a):
     else:
         rows.append(("updated", local(i.get("updated"))))
     src = {"manual": " (직접)", "auto": " (자동)", "github": " (GitHub)"}
-    rows += [("서버", (i.get("server") or "-") + (src.get(i.get("server_src"), "") if i.get("server") else "")),
+    rows += [("단계", stage_text(i) or "-"),
+             ("서버", (i.get("server") or "-") + (src.get(i.get("server_src"), "") if i.get("server") else "")),
              ("진행상태", PROGRESS.get(i.get("progress") or "", i.get("progress"))
               + (src.get(i.get("progress_src"), "") if i.get("progress") else "")),
              ("세션", ", ".join("%s %s %s" % (x.get("server") or x.get("host"), x.get("state"), fmt_age(age_s(x.get("last_at"))))
@@ -379,14 +386,27 @@ def cmd_note(a):
     body = {"host": socket.gethostname().split(".")[0]}
     if a.text:
         body["note"] = a.text
-    if a.progress:
-        body["progress"] = a.progress
     if len(body) == 1:
-        raise Fail("nothing to record: give TEXT and/or --progress")
+        raise Fail("nothing to record: give TEXT")
     r = call(a, "POST", "/api/issues/%s/auto" % key, body)
     if a.json:
         return dump(r)
-    print("%s 자동 기록%s" % (key, "" if r.get("changed") else " (변경 없음: 직접 지정한 값 유지)"))
+    print("%s 자동 기록%s" % (key, "" if r.get("changed") else " (변경 없음)"))
+    return 0
+
+
+def cmd_stage(a):
+    key = a.key.upper()
+    if not KEY_RE.match(key):
+        raise Fail("invalid issue key: %s" % a.key)
+    body = {"name": a.name, "host": socket.gethostname().split(".")[0], "note": a.text or ""}
+    if a.agents:
+        body["agents"] = a.agents
+    r = call(a, "POST", "/api/issues/%s/stage" % key, body, timeout=REFRESH_TIMEOUT)
+    if a.json:
+        return dump(r)
+    st = r.get("stage") or {}
+    print("%s 현재 단계: %s" % (key, " · ".join(x for x in (st.get("label"), st.get("detail")) if x) or "-"))
     return 0
 
 
@@ -444,7 +464,36 @@ def session_title(inp):
     return title
 
 
-def wait_flag(inp, op):
+SRC_RE = re.compile(r"\.(?:c|cc|cpp|h|hpp|i|y|l|java)$")
+EDIT_DIR = os.path.expanduser("~/.cache/cjboard/edits")
+
+
+def edit_action(inp):
+    """edit_src / edit_tc for a source or testcase edit; reported once per 10 min unless the kind changes."""
+    path = (inp.get("tool_input") or {}).get("file_path") or ""
+    sid = re.sub(r"[^\w-]", "", inp.get("session_id") or "")[:64]
+    if not sid or "/tmp/" in path or "/.tmp/" in path:
+        return None
+    action = "edit_tc" if "testcases" in path else "edit_src" if SRC_RE.search(path) else None
+    if not action:
+        return None
+    mark = os.path.join(EDIT_DIR, sid)
+    try:
+        with open(mark) as f:
+            if f.read() == action and time.time() - os.path.getmtime(mark) < 600:
+                return None
+    except OSError:
+        pass
+    try:
+        os.makedirs(EDIT_DIR, exist_ok=True)
+        with open(mark, "w") as f:
+            f.write(action)
+    except OSError:
+        pass
+    return action
+
+
+def wait_flag(inp, op, kind=""):
     """Per-session marker: the board shows this session as 결정 필요 until a later tool call ends the wait."""
     sid = re.sub(r"[^\w-]", "", inp.get("session_id") or "")[:64]
     if not sid:
@@ -453,8 +502,15 @@ def wait_flag(inp, op):
     try:
         if op == "set":
             os.makedirs(WAIT_DIR, exist_ok=True)
-            open(path, "w").close()
+            if kind == "ask" or not os.path.exists(path):  # AskUserQuestion also raises a permission prompt
+                with open(path, "w") as f:
+                    f.write(kind)
         elif op == "take":
+            with open(path) as f:
+                asked = f.read() == "ask"
+            # background agents keep running tools while the dialog is open: those are not an answer
+            if inp.get("agent_id") or (asked and inp.get("tool_name") != "AskUserQuestion"):
+                return False
             os.unlink(path)
             return True
         elif op == "clear" and os.path.exists(path):
@@ -468,12 +524,14 @@ def hook_payload(inp):
     """Normalize a hook input into the board's /api/hook body, or None when the event is not interesting."""
     ev = inp.get("hook_event_name") or ""
     body = {"event": ev}
+    if ev == "UserPromptSubmit" and re.match(r"\s*(?:<task-notification|\[SYSTEM NOTIFICATION)", str(inp.get("prompt") or "")):
+        ev = body["event"] = "Wake"  # a background task finished; the user has not answered anything
     if ev in ("UserPromptSubmit", "Stop", "SessionEnd"):
         wait_flag(inp, "clear")
     elif ev == "PreToolUse" and inp.get("tool_name") == "AskUserQuestion" or (
             ev == "Notification" and inp.get("notification_type") in DECISION_NTYPES):
-        wait_flag(inp, "set")
-    if ev in ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"):
+        wait_flag(inp, "set", "ask" if ev == "PreToolUse" else "prompt")
+    if ev in ("SessionStart", "UserPromptSubmit", "Wake", "Stop", "SessionEnd"):
         if ev == "Stop":
             msg = inp.get("last_assistant_message") or ""
             body["text"], body["tail"] = msg[:1500], msg[-400:]
@@ -487,14 +545,18 @@ def hook_payload(inp):
         body["event"] = "Ask"
         body["text"] = " / ".join(q.get("question", "") for q in qs if isinstance(q, dict))[:1500]
     elif ev == "PostToolUse" and inp.get("tool_name") != "Bash":
-        if not wait_flag(inp, "take"):
+        waited = wait_flag(inp, "take")
+        action = edit_action(inp) if inp.get("tool_name") in ("Edit", "Write", "MultiEdit") else None
+        if not waited and not action:
             return None
-        body["event"] = "Resume"
+        body["event"], body["resumed"] = "Resume", waited
+        if action:
+            body["action"] = action
     elif ev == "PostToolUse" and inp.get("tool_name") == "Bash":
         cmd = (inp.get("tool_input") or {}).get("command") or ""
         resp = inp.get("tool_response")
         out = json.dumps(resp, ensure_ascii=False) if not isinstance(resp, str) else resp
-        body["event"] = "Bash"
+        body["event"], body["resumed"] = "Bash", wait_flag(inp, "take")
         if re.search(r"\bgh\s+pr\s+create\b", cmd):
             url = GH_URL_RE.search(out or "")
             body.update(action="pr_create", note="PR 올림" + (" " + url.group(0) if url else ""))
@@ -503,7 +565,7 @@ def hook_payload(inp):
         else:
             m = re.match(r"^\s*wt\s+note\b(.*)$", cmd, re.S)
             if not m:
-                if wait_flag(inp, "take"):
+                if body["resumed"]:
                     body["event"] = "Resume"
                     body.update(session_id=inp.get("session_id") or "", cwd=inp.get("cwd") or "",
                                 host=socket.gethostname().split(".")[0], title=session_title(inp))
@@ -582,9 +644,16 @@ def main(argv=None):
     s = sub.add_parser("note", parents=[common], help="automatic record from a work session (자동 기록 칸; memo untouched)")
     s.add_argument("key")
     s.add_argument("text", nargs="?", help="one short line, e.g. '분석 완료', '구현 완료', 'TC 추가 검토 필요'")
-    s.add_argument("--progress", choices=["analysis_impl", "pr_review", "ci_test"],
-                   help="also report the stage (ignored if the user set one by hand)")
     s.set_defaults(fn=cmd_note)
+    s = sub.add_parser("stage", parents=[common], help="report the work stage or a verified result of an issue")
+    s.add_argument("key")
+    s.add_argument("name", choices=["analysis", "implement", "tc_review", "tc_ok", "tc_none", "run_ok", "run_bad",
+                                    "force_draft"],
+                   help="doing: analysis|implement|tc_review; verified: tc_ok (built and passed), tc_none (no TC needed), "
+                        "run_ok / run_bad (run all finished; failures unrelated / caused by the PR), force_draft")
+    s.add_argument("text", nargs="?", help="one short line for the log")
+    s.add_argument("--agents", type=int, help="number of agents working on it")
+    s.set_defaults(fn=cmd_stage)
     s = sub.add_parser("hook", parents=[common], help="Claude Code hook entry point (stdin = hook JSON); silent")
     s.set_defaults(fn=cmd_hook)
 

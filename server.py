@@ -16,6 +16,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from urllib.parse import urlparse, parse_qs
 
+import stages
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(BASE, "static")
 DATA = CACHE = STATE_FILE = STATE_LOCK = BACKUPS = SESS_FILE = NOTI_FILE = None  # set by set_data_dir()
@@ -63,10 +65,25 @@ commits(last:1){nodes{commit{statusCheckRollup{state}}}}"""
 GQL = "query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{... on PullRequest{" + PR_FIELDS + "}}}}"
 # my open PRs also carry comments (/run commands) and gha-ci statuses, to derive the "CI 테스트중" stage
 MINE_EXTRA = """comments(last:40){nodes{author{login} createdAt body}}
+headRefOid history:commits(last:30){nodes{commit{committedDate parents{totalCount}}}}
+reviews(last:60){nodes{author{login __typename} state submittedAt comments{totalCount}}}
+latestReviews(first:50){nodes{author{login __typename} state submittedAt comments{totalCount}}}
 head:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:80){nodes{... on StatusContext{context state createdAt}}}}}}}"""
 GQL_MINE = ("query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{... on PullRequest{"
             + PR_FIELDS + " " + MINE_EXTRA + "}}}}")
 GH_ME = "InChiJun"
+ENGINE_REPO = "CUBRID/cubrid"
+TC_REPOS = ("cubrid-testcases", "cubrid-testcases-private-ex")
+# the TC PRs of engine PR N have the head branch tc/pr-N
+TC_Q = """r%d:repository(owner:"CUBRID",name:"%s"){%s}"""
+TC_PR = """p%d:pullRequests(headRefName:"tc/pr-%d",first:1,orderBy:{field:CREATED_AT,direction:DESC}){nodes{
+number title url state isDraft changedFiles repository{nameWithOwner} author{login}
+reviewRequests(first:20){nodes{requestedReviewer{... on User{login} ... on Team{name}}}}
+reviews(last:60){nodes{author{login __typename} state submittedAt comments{totalCount}}}
+latestReviews(first:50){nodes{author{login __typename} state submittedAt comments{totalCount}}}
+history:commits(last:30){nodes{commit{committedDate parents{totalCount}}}}
+commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}"""
+MINE_REFRESH = 600  # my open PRs drive the stage on the cards, so they are re-read more often than the rest
 CI_QUEUE_SECS = 3 * 3600  # a /run comment with no gha-ci status after it yet counts as "testing" this long
 # merged PRs of board issues: one aliased search per JIRA key, batched into few GraphQL calls
 MERGED_Q = 'is:pr is:merged org:CUBRID "%s" in:title'
@@ -237,11 +254,14 @@ def get_board():
     prs = read_json(os.path.join(CACHE, "prs.json"), {})
     sessions = active_sessions()
     issues = []
+    idx = stage_index(prs)
     for i in cache.get("issues", []):
         m = state.get(i["key"], {})
-        prog, prog_src = effective_progress(m, i["key"], prs)
+        st = stage_of(i["key"], m, prs, idx)
+        prog, prog_src = effective_progress(m, st)
         issues.append(dict(i, server=m.get("server", ""), progress=prog, progress_src=prog_src,
                            server_src=src_of(m, "server"),
+                           stage=st["stage"], stage_label=st["label"], stage_detail=st["detail"],
                            memo=m.get("memo", ""), meta_updated_at=m.get("updated_at"),
                            auto_log=m.get("auto_log") or [],
                            sessions=[x for x in sessions if x.get("key") == i["key"]]))
@@ -253,6 +273,110 @@ def get_board():
 def fetch_pr_list(q, gql=GQL):
     out = run(["gh", "api", "graphql", "-f", "query=" + gql, "-F", "q=" + q])
     return parse_prs(json.loads(out)["data"]["search"]["nodes"])
+
+
+def review_facts(n):
+    """Human reviews except mine, and when code (not a merge of develop) was last committed."""
+    revs = {}
+    for f in ("latestReviews", "reviews"):  # reviews is cut at 60; latestReviews still has every reviewer
+        for r in (n.get(f) or {}).get("nodes") or []:
+            who = (r or {}).get("author") or {}
+            if who.get("__typename") == "User" and who["login"] != GH_ME:
+                revs[(who["login"], r.get("submittedAt"))] = {
+                    "by": who["login"], "state": r.get("state"), "at": r.get("submittedAt"),
+                    "comments": (r.get("comments") or {}).get("totalCount") or 0}
+    code = [c["commit"]["committedDate"] for c in (n.get("history") or {}).get("nodes") or []
+            if c["commit"]["parents"]["totalCount"] < 2]
+    return {"reviews": [revs[k] for k in sorted(revs, key=lambda k: (k[1] or "", k[0]))],
+            "commit_at": max(code, default=None)}
+
+
+def set_code_at(prs, old_prs, last_check):
+    """code_at = earliest moment the code can have been on GitHub: a commit made before the previous check but
+    first seen now was pushed after that check."""
+    old = {p["url"]: p for p in old_prs}
+    for p in prs:
+        o = old.get(p["url"])
+        if o and o.get("commit_at") == p["commit_at"]:
+            p["code_at"] = o.get("code_at")
+        elif o and last_check:
+            p["code_at"] = max(p["commit_at"], last_check, key=stages.ts)
+        else:
+            p["code_at"] = p["commit_at"]
+
+
+def fetch_tcs(numbers):
+    """{engine PR number: [TC PR...]}"""
+    out = {}
+    numbers = sorted(set(numbers))
+    for i in range(0, len(numbers), 15):
+        chunk = numbers[i:i + 15]
+        q = "{" + " ".join(TC_Q % (j, repo, " ".join(TC_PR % (n, n) for n in chunk))
+                           for j, repo in enumerate(TC_REPOS)) + "}"
+        data = json.loads(run(["gh", "api", "graphql", "-f", "query=" + q]))["data"]
+        for rd in data.values():
+            for n in chunk:
+                for x in ((rd or {}).get("p%d" % n) or {}).get("nodes") or []:
+                    tc = parse_prs([x])[0]
+                    tc.update(review_facts(x), changed=x.get("changedFiles") or 0)
+                    out.setdefault(str(n), []).append(tc)
+    return out
+
+
+def fetch_gone(old_mine, mine):
+    """Merged ones among my engine PRs that left the open list (read directly: the search index lags)."""
+    now_open = {p["url"] for p in mine}
+    nums = [p["number"] for p in old_mine if p["repo"] == ENGINE_REPO and p["url"] not in now_open]
+    if not nums:
+        return []
+    q = '{repository(owner:"CUBRID",name:"cubrid"){%s}}' % " ".join(
+        "p%d:pullRequest(number:%d){%s}" % (n, n, PR_FIELDS) for n in nums)
+    nodes = json.loads(run(["gh", "api", "graphql", "-f", "query=" + q]))["data"]["repository"].values()
+    return [p for p in parse_prs(nodes) if p["state"] == "MERGED"]
+
+
+def fetch_mine(old, merged):
+    """My open PRs with their TC PRs, and the TC PRs of merged engine PRs of issues still on the board."""
+    started = now()
+    mine = fetch_pr_list(PR_QUERIES["my_prs"], GQL_MINE)
+    known = {p["url"] for p in merged}
+    recent = [p for p in old.get("merged") or [] if time.time() - stages.ts(p.get("merged_at")) < 86400]
+    for p in fetch_gone(old.get("my_prs") or [], mine) + recent:
+        if p["url"] not in known:
+            known.add(p["url"])
+            merged = merged + [p]
+    open_nums = [p["number"] for p in mine if p["repo"] == ENGINE_REPO]
+    board = {i["key"] for i in read_json(os.path.join(CACHE, "jira.json"), {}).get("issues", [])}
+    merged_nums = [p["number"] for p in merged if p["repo"] == ENGINE_REPO and p["author"] == GH_ME and p["jira_key"] in board]
+    tcs = fetch_tcs(open_nums + merged_nums)
+    for p in mine:
+        if p["repo"] == ENGINE_REPO:
+            p["tcs"] = tcs.get(str(p["number"]), [])
+    olds = old.get("my_prs") or []
+    set_code_at(mine, olds, old.get("mine_at"))
+    set_code_at([t for ts_ in tcs.values() for t in ts_], [t for p in olds for t in p.get("tcs") or []]
+                + [t for ts_ in (old.get("merged_tcs") or {}).values() for t in ts_], old.get("mine_at"))
+    return {"my_prs": mine, "merged": merged, "merged_tcs": {str(n): tcs.get(str(n), []) for n in merged_nums},
+            "mine_at": started}
+
+
+_pr_fetch = threading.Lock()  # the two PR refreshers must not overwrite each other with an older read
+
+
+def refresh_mine():
+    path = os.path.join(CACHE, "prs.json")
+    try:
+        with _pr_fetch:
+            c = read_json(path, {})
+            new = fetch_mine(c, c.get("merged") or [])
+            changed = any(c.get(k) != new[k] for k in ("my_prs", "merged", "merged_tcs"))
+            c.update(new)
+            c.setdefault("fetched_at", None)
+            with lock:
+                atomic_write(path, c)
+        return {"ok": True, "error": None, "count": len(new["my_prs"]), "changed": changed}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e), "count": None}
 
 
 def parse_prs(nodes):
@@ -281,13 +405,15 @@ def parse_prs(nodes):
         })
         if "comments" in n:  # GQL_MINE
             runs = [c.get("createdAt") or "" for c in (n.get("comments") or {}).get("nodes") or []
-                    if c and ((c.get("author") or {}).get("login") or "").lower() == GH_ME.lower() and (c.get("body") or "").strip().startswith("/run")]
+                    if c and (c.get("body") or "").strip().startswith("/run")]  # whoever asked
             hc = (n.get("head") or {}).get("nodes") or []
             ctx = ((((hc[0].get("commit") or {}).get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes")
                    if hc else None) or []
             gha = [x for x in ctx if x and (x.get("context") or "").startswith("gha-ci")]
-            prs[-1].update(run_at=max(runs) if runs else None,
-                           gha_pending=any(x.get("state") in ("PENDING", "EXPECTED") for x in gha),
+            run_at = max(runs) if runs else None
+            prs[-1].update(review_facts(n), head=n.get("headRefOid"), run_at=run_at,
+                           ci_queued=bool(run_at) and time.time() - stages.ts(run_at) < CI_QUEUE_SECS,
+                           gha={x["context"]: x.get("state") for x in gha},
                            gha_latest_at=max((x.get("createdAt") or "" for x in gha), default=None))
     return prs
 
@@ -312,14 +438,13 @@ def fetch_merged_for_keys(keys):
 def refresh_prs():
     path = os.path.join(CACHE, "prs.json")
     try:
-        c = {"fetched_at": now()}
-        for name, q in PR_QUERIES.items():
-            c[name] = fetch_pr_list(q, GQL_MINE if name == "my_prs" else GQL)
-        keys = [i["key"] for f in ("jira.json", "done.json")
-                for i in read_json(os.path.join(CACHE, f), {}).get("issues", [])]
-        c["merged"] = fetch_merged_for_keys(keys)
-        with lock:
-            atomic_write(path, c)
+        with _pr_fetch:
+            c = {"fetched_at": now(), "to_review": fetch_pr_list(PR_QUERIES["to_review"])}
+            keys = [i["key"] for f in ("jira.json", "done.json")
+                    for i in read_json(os.path.join(CACHE, f), {}).get("issues", [])]
+            c.update(fetch_mine(read_json(path, {}), fetch_merged_for_keys(keys)))
+            with lock:
+                atomic_write(path, c)
         last_error["prs"] = None
         return {"ok": True, "error": None, "count": len(c["to_review"]) + len(c["my_prs"])}
     except Exception as e:  # noqa: BLE001
@@ -339,11 +464,11 @@ def get_prs(month):
     return {"fetched_at": cache.get("fetched_at"), "source": "gh", "source_ok": ok, "error": err,
             "pr_dashboard_url": PR_DASH % month,
             "to_review": cache.get("to_review", []), "my_prs": cache.get("my_prs", []),
-            "merged": cache.get("merged", [])}
+            "merged": cache.get("merged", []), "mine_at": cache.get("mine_at")}
 
 
 # ---------- refresh coordination ----------
-REFRESHERS = {"board": refresh_board, "prs": refresh_prs, "done": refresh_done}
+REFRESHERS = {"board": refresh_board, "prs": refresh_prs, "done": refresh_done, "mine": refresh_mine}
 _inflight = {}  # source -> {"done": Event, "result": dict}
 _inflight_lock = threading.Lock()
 
@@ -370,7 +495,9 @@ def refresh(name, why):
             _inflight.pop(name, None)
         job["done"].set()
     r = job["result"]
-    if leader and r["ok"]:
+    if r["ok"] and name != "done":
+        check_stages()
+    if r["ok"] and r.get("changed", True):
         bump()
     log("refresh %s (%s): %s count=%s in %.1fs%s" % (
         name, why, "ok" if r["ok"] else "FAILED", r["count"], time.time() - t0,
@@ -394,6 +521,18 @@ def auto_refresh_loop(interval):
         time.sleep(interval)
         for n in ("board", "prs", "done"):
             refresh(n, "auto")
+
+
+def mine_refresh_loop():
+    while True:
+        time.sleep(60)
+        c = read_json(os.path.join(CACHE, "prs.json"), {})
+        if time.time() - max(stages.ts(c.get("mine_at")), _mine_try[0]) >= MINE_REFRESH - 30:
+            _mine_try[0] = time.time()  # a failing GitHub is retried at the same pace, not every minute
+            refresh("mine", "auto")
+
+
+_mine_try = [0]
 
 
 def read_version():
@@ -539,11 +678,11 @@ def save_meta(key, body):
                 raise MemoConflict(m.get("memo", ""))
             daily_backup(state)
             m.update({k: body[k] for k in body if k not in ("append_memo", "base_memo")})
-            if "server" in body:  # picked by hand: automation leaves it alone until cleared
+            if "server" in body:  # picked by hand: holds until a session works on the issue again
                 m["server_src"] = "manual" if body["server"] else ""
             if "progress" in body:
                 m["progress_src"] = "manual" if body["progress"] else ""
-                m["progress_at"] = now()
+                m["progress_sig"] = stage_sig(stage_of(key, m, read_json(os.path.join(CACHE, "prs.json"), {})))
             if "append_memo" in body:
                 cur = m.get("memo", "")
                 m["memo"] = (cur.rstrip("\n") + "\n" + body["append_memo"]) if cur.strip() else body["append_memo"]
@@ -558,39 +697,16 @@ def save_meta(key, body):
     return m
 
 
-def release_pins(keys):
-    """Hand server/progress values picked by hand back to automation. The values stay until newer evidence comes."""
-    if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and KEY_RE.match(k) for k in keys):
-        raise ValueError("keys must be a non-empty list of issue keys")
-    released = []
-
-    def fn(state):
-        for key in sorted(set(keys)):
-            m = state.get(key)
-            if not isinstance(m, dict):
-                continue
-            pinned = [f for f in ("server", "progress") if src_of(m, f) == "manual"]
-            if pinned:
-                state[key] = dict(m, updated_at=now(), **{f + "_src": "auto" for f in pinned})
-                released.append(key)
-        return bool(released)
-
-    if mutate_state(fn):
-        bump()
-    return {"ok": True, "released": released}
-
-
 # ---------- automation: Claude session hooks, auto fields, notifications ----------
 TOKEN = ""  # CJBOARD_TOKEN; required by /api/hook and /api/issues/<KEY>/auto when set
-STAGE_ORDER = {"": 0, "analysis_impl": 1, "pr_review": 2, "ci_test": 3}
 AUTO_LOG_KEEP = 30  # per kind, so frequent turn entries never push out milestones
 NOTI_KEEP = 300
 SESSION_KEEP_SECS = 7 * 86400
 SESSION_ACTIVE_SECS = 24 * 3600
 HOST_SERVER_RE = re.compile(r"^chijun(\d+)$")
 ANY_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9})-(\d+)\b")
-HOOK_EVENTS = {"SessionStart", "UserPromptSubmit", "Stop", "Notification", "SessionEnd", "Ask", "Bash", "Resume"}
-HOOK_ACTIONS = {"pr_create", "run_all", "note"}
+HOOK_EVENTS = {"SessionStart", "UserPromptSubmit", "Stop", "Notification", "SessionEnd", "Ask", "Bash", "Resume", "Wake"}
+HOOK_ACTIONS = {"pr_create", "run_all", "note", "edit_src", "edit_tc"}
 DECISION_NTYPES = {"permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"}
 _rev = [0]  # bumped on every change the page should re-read (meta, auto fields, sessions, notifications, refresh)
 _sched = set()
@@ -601,53 +717,127 @@ def bump():
         _rev[0] += 1
 
 
-def iso_ts(s):
-    """ISO-8601 (with Z or offset) -> epoch seconds; None if unparsable."""
-    if not s:
-        return None
+def stage_index(prs):
+    """Per issue key: my open engine PRs, my merged engine PRs, and the TC PRs of the merged ones."""
+    idx = {}
+    for name in ("my_prs", "merged"):
+        for p in prs.get(name) or []:
+            if p.get("repo") == ENGINE_REPO and p.get("jira_key") and p.get("author") == GH_ME:
+                idx.setdefault(p["jira_key"], {"my_prs": [], "merged": []})[name].append(p)
+    return idx
+
+
+def stage_of(key, m, prs, idx=None):
+    e = (stage_index(prs) if idx is None else idx).get(key) or {"my_prs": [], "merged": []}
+    tcs = [t for p in e["merged"] for t in (prs.get("merged_tcs") or {}).get(str(p["number"]), [])]
+    return stages.compute(m.get("reports"), e["my_prs"], e["merged"], tcs)
+
+
+def stage_sig(st):
+    return "%s/%s" % (st["stage"], st["ci"])
+
+
+def effective_progress(m, st):
+    """(progress, source). A value picked by hand holds until the computed stage changes."""
+    if m.get("progress_src") == "manual" and m.get("progress") and m.get("progress_sig") == stage_sig(st):
+        return m["progress"], "manual"
+    if st["stage"]:
+        return stages.progress(st), "github" if st["ci"] else "auto"
+    return m.get("progress", ""), src_of(m, "progress")
+
+
+def check_stages():
+    """Log stage changes of board issues, and notify when one starts waiting for the user (review / merge)."""
+    board = {i["key"]: i for i in read_json(os.path.join(CACHE, "jira.json"), {}).get("issues", [])}
+    alerts = []
+
+    def fn(state):
+        prs = read_json(os.path.join(CACHE, "prs.json"), {})  # inside the lock: never act on an older copy
+        idx = stage_index(prs)
+        changed = False
+        for key in board:
+            m = state.get(key) or {"server": "", "progress": "", "memo": ""}
+            st = stage_of(key, m, prs, idx)
+            if m.get("progress_sig") not in (None, stage_sig(st)):  # the hand-picked progress has expired for good
+                m = dict(m, progress="", progress_src="", progress_sig=None, updated_at=now())
+                state[key] = m
+                changed = True
+            cur = {"stage": st["stage"], "label": st["label"]}
+            old = m.get("stage_last")
+            if not st["stage"] or old == cur:
+                continue
+            m = dict(m, stage_last=cur)
+            if old is not None:  # first sight after an upgrade is not a change
+                m["auto_log"] = trim_log(list(m.get("auto_log") or []) + [{"at": now(), "host": "", "text": "단계: " + st["label"]}])
+                m["updated_at"] = now()
+                if st["stage"] in stages.ALERTS and old.get("stage") != st["stage"]:
+                    alerts.append((key, st))
+            state[key] = m
+            changed = True
+        return changed
+
     try:
-        s = s.replace("Z", "+00:00")
-        if len(s) > 6 and s[-3] == ":" and s[-6] in "+-":  # py3.6 %z wants +0000
-            s = s[:-3] + s[-2:]
-        return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z").timestamp()
-    except ValueError:
-        return None
+        changed = mutate_state(fn)
+    except StateError as e:
+        log("check_stages: %s" % e)
+        return
+    for key, st in alerts:
+        add_notification({"session_id": "", "host": "", "server": "", "title": board[key].get("summary", ""), "key": key,
+                          "kind": "alert", "head": stages.ALERTS[st["stage"]], "text": st["detail"]})
+    if changed:
+        bump()
 
 
-def ci_running(pr):
-    if pr.get("gha_pending"):
+def report_stage(key, b):
+    """A session reports what it is doing or has verified (`cjboard stage`)."""
+    if not isinstance(b, dict):
+        raise ValueError("body must be a JSON object")
+    name, note, host, agents = s_(b, "name", 20), s_(b, "note", 300), s_(b, "host", 40), b.get("agents")
+    if name not in stages.REPORTS:
+        raise ValueError("name must be one of " + ", ".join(stages.REPORTS))
+    if agents is not None and (not isinstance(agents, int) or isinstance(agents, bool) or not 1 <= agents <= 20):
+        raise ValueError("agents must be 1-20")
+    head = None
+    if name in ("run_ok", "run_bad", "force_draft"):  # these are claims about the current PR head
+        r = refresh("mine", "stage-report")
+        if not r["ok"]:
+            raise ValueError("cannot check the PR on GitHub: %s" % r["error"])
+        pr = stages.pick(stage_index(read_json(os.path.join(CACHE, "prs.json"), {})).get(key, {}).get("my_prs"))
+        if not pr:
+            raise ValueError("no open engine PR for " + key)
+        ci = stages.ci_state(pr, stages.live_tcs(pr))
+        if ci not in ("ok", "fail"):
+            raise ValueError("run all has not finished on the current engine/TC commits (CI: %s)" % ci)
+        head = pr.get("head")
+
+    prev = {}
+    def fn(state):
+        m = dict(state.get(key) or {"server": "", "progress": "", "memo": ""})
+        rep = dict(m.get("reports") or {})
+        if name in stages.ACTIVITIES:
+            rep["activity"] = {"name": name, "at": now(), "agents": agents}
+        elif name in ("tc_ok", "tc_none"):
+            rep["tc"] = {"result": name[3:], "at": now()}
+        elif name == "force_draft":
+            rep["force"] = {"head": head, "at": now()}
+        else:
+            prev.update(rep.get("ci") or {})
+            rep["ci"] = {"result": name[4:], "head": head, "at": now()}
+        m["reports"], m["updated_at"] = rep, now()
+        state[key] = m
         return True
-    run_ts = iso_ts(pr.get("run_at"))
-    if run_ts is None:
-        return False
-    last = iso_ts(pr.get("gha_latest_at"))
-    return (last is None or last < run_ts) and time.time() - run_ts < CI_QUEUE_SECS
 
-
-def github_stage(prs, key):
-    """Stage implied by my open PRs for `key`: ci_test while a /run is being tested, else pr_review."""
-    stage = None
-    for pr in prs.get("my_prs") or []:
-        if pr.get("jira_key") != key:
-            continue
-        if ci_running(pr):
-            return "ci_test"
-        stage = "pr_review"
-    return stage
-
-
-def effective_progress(m, key, prs):
-    """(progress, source). A value set by hand wins; otherwise the newest evidence of GitHub vs session reports."""
-    stored = m.get("progress", "")
-    src = src_of(m, "progress")
-    if src == "manual":
-        return stored, "manual"
-    gh = github_stage(prs, key)
-    if gh:
-        gh_ts, own_ts = iso_ts(prs.get("fetched_at")), iso_ts(m.get("progress_at"))
-        if not stored or own_ts is None or (gh_ts is not None and gh_ts >= own_ts):
-            return gh, "github"
-    return stored, ("auto" if stored else "")
+    mutate_state(fn)
+    text = {"tc_ok": "TC 검증 완료", "tc_none": "TC 추가·수정 필요 없음", "run_ok": "run all 결과 확인: PR로 인한 오류 없음",
+            "run_bad": "run all 결과 확인: PR로 인한 오류 있음", "force_draft": "강제 merge 요청 초안 완성"}.get(name, "")
+    if text or note:
+        auto_update(key, note=": ".join(x for x in (text, note) if x), host=host)
+    if name == "run_bad" and not (prev.get("result") == "bad" and prev.get("head") == head):
+        add_notification({"session_id": "", "host": host, "server": server_for_host(host), "title": "", "key": key,
+                          "kind": "alert", "head": "PR 때문에 CI 오류", "text": note})
+    check_stages()
+    bump()
+    return {"ok": True, "stage": stage_of(key, read_state_strict().get(key, {}), read_json(os.path.join(CACHE, "prs.json"), {}))}
 
 
 def src_of(m, field):
@@ -754,11 +944,8 @@ def closing_question(tail):
     return lines[-1] if lines and re.search("[?\uff1f][\"'\u201d\u2019*_`)\\s]*(\\([^()]{0,40}\\))?$", lines[-1]) else ""
 
 
-def auto_update(key, server=None, progress=None, note=None, host="", progress_if_empty=False, kind=None):
-    """Fields filled in automatically (session hooks, `cjboard note`). Never touches the memo, and never
-    overrides a server/progress the user picked by hand."""
-    if progress is not None and progress not in STAGE_ORDER:
-        raise ValueError("invalid progress")
+def auto_update(key, server=None, note=None, host="", kind=None, activity=None, only_first=False):
+    """Fields filled in automatically (session hooks, `cjboard note`). Never touches the memo."""
     for name, v in (("server", server), ("note", note), ("host", host)):
         if v is not None and not isinstance(v, str):
             raise ValueError(name + " must be a string")
@@ -769,11 +956,13 @@ def auto_update(key, server=None, progress=None, note=None, host="", progress_if
     def fn(state):
         m = dict(state.get(key, {"server": "", "progress": "", "memo": ""}))
         changed = False
-        if server and src_of(m, "server") != "manual" and (m.get("server") != server or m.get("server_src") != "auto"):
+        if server and (m.get("server") != server or m.get("server_src") != "auto"):
             m["server"], m["server_src"] = server, "auto"
             changed = True
-        if progress and src_of(m, "progress") != "manual" and not (progress_if_empty and m.get("progress")):
-            m["progress"], m["progress_src"], m["progress_at"] = progress, "auto", now()
+        cur = (m.get("reports") or {}).get("activity") or {}
+        if activity and not (only_first and cur):
+            agents = cur.get("agents") if cur.get("name") == activity else None
+            m["reports"] = dict(m.get("reports") or {}, activity={"name": activity, "at": now(), "agents": agents})
             changed = True
         if note:
             lg = list(m.get("auto_log") or [])
@@ -791,11 +980,16 @@ def auto_update(key, server=None, progress=None, note=None, host="", progress_if
     return changed
 
 
-def add_notification(item, dedupe_secs=0):
+def add_notification(item, dedupe_secs=0, same_text_secs=0):
     def fn(d):
         if not isinstance(d.get("items"), list):
             d["items"] = []
         items = d["items"]
+        if same_text_secs:
+            for x in items:
+                if (x.get("session_id") == item.get("session_id") and x.get("text") == item.get("text")
+                        and time.time() - (x.get("ts") or 0) < same_text_secs):
+                    return None
         if dedupe_secs:
             for x in reversed(items[-30:]):
                 if (x.get("session_id") == item.get("session_id") and x.get("kind") == item.get("kind")
@@ -812,13 +1006,13 @@ def add_notification(item, dedupe_secs=0):
     return it
 
 
-def mark_read(ids=None, all_=False):
+def mark_read(ids=None, all_=False, session=None):
     want = set(ids or [])
 
     def fn(d):
         n = 0
         for x in d.get("items") if isinstance(d.get("items"), list) else []:
-            if isinstance(x, dict) and not x.get("read") and (all_ or x.get("id") in want):
+            if isinstance(x, dict) and not x.get("read") and (all_ or x.get("id") in want or (session and x.get("session_id") == session)):
                 x["read"] = True
                 n += 1
         return n
@@ -828,12 +1022,47 @@ def mark_read(ids=None, all_=False):
     return n
 
 
+def dismiss_session(sid):
+    def fn(d):
+        s = (d.get("sessions") or {}).get(sid)
+        if isinstance(s, dict) and s.get("state") == "waiting":
+            s.update(state="idle", q="", p="", ask="")
+            return True
+        return False
+    done = mutate_json(SESS_FILE, fn)
+    mark_read(session=sid)
+    bump()
+    return {"ok": True, "dismissed": done}
+
+
+def adopt_session_servers():
+    """Upgrade step: servers set by hand before automation existed (no server_src) follow the latest session."""
+    best = {}
+    for s in (read_json(SESS_FILE, {}).get("sessions") or {}).values():
+        if s.get("key") and s.get("turn_ts") and s["turn_ts"] > best.get(s["key"], {}).get("turn_ts", 0):
+            best[s["key"]] = s
+
+    def fn(state):
+        n = 0
+        for key, s in best.items():
+            m = state.get(key)
+            if m and m.get("server") and not m.get("server_src"):
+                state[key] = dict(m, server=s["server"], server_src="auto")
+                n += 1
+        return n
+    try:
+        mutate_state(fn)
+    except StateError as e:
+        log("adopt_session_servers: %s" % e)
+
+
 def active_sessions():
     d = read_json(SESS_FILE, {})
     ss = d.get("sessions") if isinstance(d, dict) else None
     cut = time.time() - SESSION_ACTIVE_SECS
     out = [dict(s, session_id=sid) for sid, s in (ss if isinstance(ss, dict) else {}).items()
-           if isinstance(s, dict) and s.get("state") != "ended" and (s.get("last_ts") or 0) >= cut]
+           if isinstance(s, dict) and s.get("state") != "ended"
+           and ((s.get("last_ts") or 0) >= cut or s.get("state") == "waiting")]  # a question stays until answered
     return sorted(out, key=lambda s: -(s.get("last_ts") or 0))
 
 
@@ -841,7 +1070,7 @@ def get_events():
     d = read_json(NOTI_FILE, {})
     items = d.get("items") if isinstance(d, dict) else None
     # decisions only: finished turns go to the card's log ("done" items are left over from older versions)
-    items = [x for x in items if isinstance(x, dict) and x.get("kind") == "decision"] if isinstance(items, list) else []
+    items = [x for x in items if isinstance(x, dict) and x.get("kind") in ("decision", "alert")] if isinstance(items, list) else []
     return {"state_error": read_state_for_view()[1], "rev": _rev[0], "unread": sum(1 for x in items if not x.get("read")),
             "items": list(reversed(items[-50:])), "sessions": active_sessions()}
 
@@ -895,48 +1124,65 @@ def handle_hook(b):
         s["cwd"] = cwd or s.get("cwd", "")
         s["key"] = key_in(s["title"], known) or key_in(s["cwd"], known, strict=True)
         s.update(host=host, server=server_for_host(host), last_event=ev, last_at=t, last_ts=ts)
-        prev_turn = s.get("turn_ts")
-        if ev == "UserPromptSubmit":
-            s["state"], s["turn_ts"] = "working", ts
+        was = s.get("state")
+        # q: the question that ended a turn, open until the user's next prompt.  p: a dialog on screen right now.
+        q, p = s.get("q") or "", s.get("p") or ""
+        if ev in ("UserPromptSubmit", "SessionEnd"):
+            q = p = ""
+        elif ev == "Stop":
+            q, p = question[:300] or q, ""
         elif decision:
+            p = text[:300] or ntype if ev == "Ask" or not p else p  # AskUserQuestion also raises a permission prompt
+        elif ev == "SessionStart" or (ev in ("Resume", "Bash") and b.get("resumed") is not False):
+            p = ""
+        if ev in ("UserPromptSubmit", "Wake"):
+            s["turn_ts"] = ts
+        if ev == "SessionEnd":
+            s["state"] = "ended"
+        elif q or p:
             s["state"] = "waiting"
         elif ev in ("Stop", "SessionStart"):
             s["state"] = "idle"
-        elif ev == "SessionEnd":
-            s["state"] = "ended"
-        elif s.get("state") == "waiting":  # the user answered / approved and the turn goes on
+        elif ev in ("UserPromptSubmit", "Wake") or was == "waiting":
             s["state"] = "working"
+        s.update(q=q, p=p, ask=p or q)
         ss[sid] = s
         for k in [k for k, v in ss.items() if not isinstance(v, dict) or (v.get("last_ts") or 0) < ts - SESSION_KEEP_SECS]:
             del ss[k]
-        return dict(s, prev_turn=prev_turn)
+        return dict(s, answered=was == "waiting" and s["state"] != "waiting")
 
     s = mutate_json(SESS_FILE, fn)
     bump()
     key = s.get("key")
     base = {"session_id": sid, "host": host, "server": s["server"], "title": s["title"], "key": key}
+    if s["answered"]:
+        mark_read(session=sid)
     if decision:
         add_notification(dict(base, kind="decision", text=question or text or ntype),
-                         dedupe_secs=0 if question else 60)  # AskUserQuestion also raises a permission prompt
-    if ev == "Stop" and key and (cache_age("prs") or 1e9) > 300:
-        schedule_refresh("prs", 5)
+                         dedupe_secs=0 if question else 60, same_text_secs=86400 if question else 0)  # AskUserQuestion also raises a permission prompt
+    if ev == "Stop" and key and (cache_age("prs") or 1e9) > 120:
+        schedule_refresh("mine", 5)
     if key and key in known and ev != "SessionEnd":
         srv = s["server"]
+        prompt = ev == "UserPromptSubmit"
         if action == "pr_create":
-            auto_update(key, server=srv, progress="pr_review", note=note or "PR 올림", host=host)
-            schedule_refresh("prs", 45)
+            auto_update(key, note=note or "PR 올림", host=host)
+            schedule_refresh("mine", 15)
         elif action == "run_all":
-            auto_update(key, server=srv, progress="ci_test", note=note or "CI 실행 (/run all)", host=host)
-            schedule_refresh("prs", 120)
+            auto_update(key, note=note or "CI 실행 (/run all)", host=host)
+            schedule_refresh("mine", 60)
         elif action == "note":
-            auto_update(key, server=srv, note=note, host=host)
+            auto_update(key, note=note, host=host)
+        elif action in ("edit_src", "edit_tc"):
+            auto_update(key, host=host, activity="implement" if action == "edit_src" else "tc_review")
         elif ev == "Stop":
-            dur = int(ts - s["prev_turn"]) if s.get("prev_turn") else None
-            auto_update(key, server=srv, note=turn_summary(text, dur), host=host, kind="turn")
-        elif ev == "UserPromptSubmit" and not github_stage(read_json(os.path.join(CACHE, "prs.json"), {}), key):
-            auto_update(key, server=srv, progress="analysis_impl", host=host, progress_if_empty=True)
-        else:
-            auto_update(key, server=srv, host=host)
+            dur = int(ts - s["turn_ts"]) if s.get("turn_ts") else None
+            auto_update(key, note=turn_summary(text, dur), host=host, kind="turn")
+        elif prompt:
+            has_pr = stage_index(read_json(os.path.join(CACHE, "prs.json"), {})).get(key)
+            auto_update(key, server=srv, host=host, activity=None if has_pr else "analysis", only_first=True)
+        if prompt or action in ("edit_src", "edit_tc"):
+            check_stages()
     return {"ok": True, "key": key, "state": s.get("state")}
 
 
@@ -1082,6 +1328,13 @@ class H(BaseHTTPRequestHandler):
             if not token_ok(self):
                 return self.send_json(401, {"error": "bad token"})
             return self.write_call(handle_hook)
+        m = re.match(r"^/api/issues/([^/]+)/stage$", p)
+        if m:
+            if not token_ok(self):
+                return self.send_json(401, {"error": "bad token"})
+            if not KEY_RE.match(m.group(1)):
+                return self.send_json(400, {"error": "invalid issue key"})
+            return self.write_call(lambda b: report_stage(m.group(1), b))
         m = re.match(r"^/api/issues/([^/]+)/auto$", p)
         if m:
             if not token_ok(self):
@@ -1095,11 +1348,11 @@ class H(BaseHTTPRequestHandler):
                     raise ValueError("fields: progress, note, host, server")
                 host = b.get("host") or ""
                 return {"ok": True, "changed": auto_update(
-                    key, server=b.get("server") or (server_for_host(host) if host else None),
-                    progress=b.get("progress") or None, note=b.get("note"), host=host)}
+                    key, server=b.get("server") or None,
+                    note=b.get("note"), host=host)}  # progress: accepted from older clients, now computed
             return self.write_call(auto)
-        if p == "/api/pins/release":
-            return self.write_call(lambda b: release_pins(b.get("keys")))
+        if p == "/api/sessions/dismiss":  # a question that no longer matters (e.g. its terminal was killed)
+            return self.write_call(lambda b: dismiss_session(s_(b, "session_id", 64)))
         if p == "/api/notifications/read":
             def rd(b):
                 ids = b.get("ids") or []
@@ -1158,11 +1411,13 @@ def main():
         print("WARNING: bound to %s without authentication - anyone who can reach it can read/edit the board" % a.host, flush=True)
     os.makedirs(CACHE, exist_ok=True)
     clean_stale_tmp()
+    adopt_session_servers()
     srv = ThreadingHTTPServer((a.host, a.port), H)
     print("CJ Work Board on http://%s:%d" % (a.host, a.port), flush=True)
     log("version=%s data_dir=%s auto_refresh=%s" % (VERSION, DATA, ("%ds" % AUTO_REFRESH) if AUTO_REFRESH else "off"))
     if AUTO_REFRESH:
         threading.Thread(target=auto_refresh_loop, args=(AUTO_REFRESH,), name="auto-refresh", daemon=True).start()
+        threading.Thread(target=mine_refresh_loop, name="mine-refresh", daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

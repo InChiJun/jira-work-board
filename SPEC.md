@@ -93,16 +93,25 @@ Notification (decision types only), SessionEnd, PreToolUse(AskUserQuestion) → 
 action `pr_create` (`gh pr create`), `run_all` (`gh` + `/run ...`) or `note` (`wt note "..."`).
 - Session title (`session_title`, else the transcript's `custom-title`, cached per session) → issue key (board/done key
   first). The session's host chijunN → card server sshN.
-- state.json per key adds `server_src`/`progress_src` (`manual` from the UI/`cjboard set`; `auto` from automation;
-  clearing a manual value releases it), `progress_at`, `auto_log` (`{at, host, text, kind?}`). Automation never writes
-  the memo and never overrides a manual value.
-- Effective progress (`GET /api/board`): manual, else the newer of GitHub (my open PR → `pr_review`; `/run` comment by me
-  with gha-ci pending or not yet reported, ≤3h → `ci_test`) vs the session-reported value.
+- state.json per key adds `server_src`/`progress_src` (`manual`|`auto`), `progress_sig`, `reports` (what sessions reported),
+  `stage_last`, `auto_log` (`{at, host, text, kind?}`). Automation never writes the memo.
+- Server = where the user last prompted a session of the issue; a manual pick lasts until the next prompt.
+- Stage (`stages.py`, shown above the memo; `stage`, `stage_label`, `stage_detail` in `GET /api/board`):
+  analysis → implement → pr_open → tc_review → tc_push → run_ok → review_ready → pr_review → review_done → merge_ready →
+  merged. Computed from my open engine PR, its TC PRs (head `tc/pr-<N>`, opened by a bot; no changed file = nothing pushed),
+  reviews, gha-ci statuses on the current head, and session reports. Rules by example: `test_stages.py`.
+- The 3-step progress follows the stage; a manual pick holds until the computed stage changes.
+- `POST /api/issues/<KEY>/stage {name, agents?, note?, host?}` (= `cjboard stage`): analysis|implement|tc_review (doing),
+  tc_ok|tc_none|run_ok|run_bad|force_draft (verified; the last three need run all finished on the current commits).
+  Source / testcase edits in a session report implement / tc_review by themselves.
+- My open PRs and their TC PRs are re-read every 10 min (`mine`), the rest with `--auto-refresh`.
 - `data/sessions.json` (7 days), `data/notifications.json` (last 300). `GET /api/events` → `{rev, unread, items, sessions}`;
   the page polls it every 10 s and reloads when `rev` changes. `POST /api/notifications/read {ids|all}`.
-  `POST /api/issues/<KEY>/auto {note?, progress?, host?}` (= `cjboard note`).
-- Notifications are decisions only: AskUserQuestion, permission or input prompts, and a turn whose final answer ends
-  with a question, from any session (deduped 60 s). `/api/events` also carries `state_error` (page banner).
+  `POST /api/issues/<KEY>/auto {note?, server?, host?}` (= `cjboard note`).
+- Notifications: decisions (AskUserQuestion, permission or input prompts, a final answer that ends with a question; the
+  same question once per session and day; marked read when answered) and alerts (`run_bad`, review_ready, merge_ready).
+  `/api/events` also carries `state_error` (page banner).
+- A session stopped on a question stays `waiting` until the user answers: its card blinks red and the bar at the top lists
+  it (`POST /api/sessions/dismiss {session_id}` clears a dead one).
 - Every finished turn of an issue-linked session is logged under the card's memo: `auto_log` entry with `kind: "turn"`
   (first non-heading line of the answer + minutes). Turns and milestones are capped at 30 each.
-- `POST /api/pins/release {keys}` turns manual server/progress values into `auto` without clearing them.

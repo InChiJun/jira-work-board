@@ -16,9 +16,9 @@
   <div class="top-right">
     <div class="fetched" id="fetched" aria-live="polite"></div>
     <div class="bell-wrap">
-      <button class="btn bell" id="btn-bell" type="button" aria-haspopup="true" aria-expanded="false" aria-label="알림" title="결정이 필요한 Claude 세션">🔔<span class="bell-n" id="bell-n" hidden></span></button>
+      <button class="btn bell" id="btn-bell" type="button" aria-haspopup="true" aria-expanded="false" aria-label="알림" title="결정이 필요한 일">🔔<span class="bell-n" id="bell-n" hidden></span></button>
       <div class="noti-panel" id="noti-panel" hidden>
-        <div class="noti-head"><b>결정 필요 알림</b><button class="btn sm" id="noti-readall" type="button">모두 읽음</button></div>
+        <div class="noti-head"><b>알림</b><button class="btn sm" id="noti-readall" type="button">모두 읽음</button></div>
         <ul class="noti-list" id="noti-list"></ul>
       </div>
     </div>
@@ -30,6 +30,7 @@
 </header>
 
 <div id="toasts" class="toasts" aria-live="polite"></div>
+<div id="waiting" class="waiting-bar" role="status" hidden></div>
 <div id="banner" class="banner-wrap" role="status" aria-live="polite"></div>
 
 <main>
@@ -46,7 +47,6 @@
       <label class="field"><span>Planned Version</span>
         <select id="f-version"><option value="">전체</option><option value="__none">미지정</option></select></label>
       <button class="btn ghost" id="f-reset" type="button">필터 초기화</button>
-      <button class="btn ghost" id="btn-unpin" type="button" title="직접 지정한 서버/진행상태를 자동 반영으로 되돌리기" hidden></button>
       <span class="count-total" id="count-total"></span>
     </div>
     <div id="board" class="board"></div>

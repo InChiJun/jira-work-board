@@ -203,9 +203,21 @@ main>section{display:flex;flex-direction:column;flex:1;min-height:0}
 .ses{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--ink-2);background:var(--surface-2);border:1px solid var(--line-2);border-radius:10px;padding:0 7px;line-height:18px}
 .ses .dot{width:7px;height:7px;border-radius:50%;background:#9aa7b8}
 .ses.st-working .dot{background:#16a34a;animation:pulse 1.4s infinite}
-.ses.st-waiting{border-color:#f59e0b;background:#fff7e8;color:#92400e}.ses.st-waiting .dot{background:#f59e0b}
+.ses.st-waiting{border-color:#f3bcbc;background:#fde8e8;color:#8a1c1c}.ses.st-waiting .dot{background:#dc2626}
 @keyframes pulse{50%{opacity:.35}}
-.card.waiting{box-shadow:0 0 0 2px #f59e0b}
+.card.your-turn{box-shadow:0 0 0 2px #dc2626}
+.card.waiting{animation:need 1.1s ease-in-out infinite}
+@keyframes need{0%,100%{box-shadow:0 0 0 3px #dc2626}50%{box-shadow:0 0 0 3px rgba(220,38,38,.12)}}
+@media (prefers-reduced-motion:reduce){.card.waiting{animation:none;box-shadow:0 0 0 3px #dc2626}}
+.waiting-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;padding:7px 20px;background:#fde8e8;color:#8a1c1c;border-bottom:1px solid #f3bcbc;font-size:12.5px}
+.w-item{display:inline-flex;max-width:520px;min-width:0;background:#fff;border:1px solid #f3bcbc;border-radius:6px;color:var(--ink)}
+.w-go,.w-x{background:none;border:0;padding:2px 8px;cursor:pointer}
+.w-go{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}.w-go:disabled{cursor:default;color:inherit}
+.w-x{color:#8a1c1c;padding-left:2px}
+.stage{display:flex;flex-direction:column;border-left:3px solid var(--accent);background:var(--accent-soft);border-radius:0 5px 5px 0;padding:3px 8px;font-size:12.5px}
+.stage span{font-size:11.5px;color:var(--ink-2)}
+.stage.s-review_ready,.stage.s-merge_ready{border-color:#dc2626;background:#fde8e8}
+.stage.s-merged{border-color:#7c3aed;background:#f3eefc}
 .card.flash{box-shadow:0 0 0 3px #3b82f6;transition:box-shadow .3s}
 .autolog{list-style:none;margin:0;padding:4px 7px;border-left:2px solid #c7d2fe;background:#f5f7ff;border-radius:0 5px 5px 0;font-size:11.5px;color:var(--ink-2);display:flex;flex-direction:column;gap:1px}
 .autolog li{overflow:hidden;word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}

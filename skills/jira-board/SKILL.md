@@ -36,23 +36,35 @@ cjboard set CBRD-26000 --server ssh2 --progress pr_review   # progress: analysis
 cjboard set CBRD-26000 --append-memo "PR #6123 올림, CI 대기"
 cjboard set CBRD-26000 --memo-file notes.md   # replace memo ('-' = stdin); --memo "" clears; --server none clears
 cjboard note CBRD-26000 "분석 완료: 원인은 X"  # 자동 기록 한 줄 (memo untouched)
-cjboard note CBRD-26000 --progress analysis_impl   # report the stage (ignored if the user fixed one by hand)
+cjboard stage CBRD-26000 analysis --agents 2   # report the work stage (see below)
 ```
 Global: `--url` / `CJBOARD_URL` (default `http://127.0.0.1:8790`; other servers: set in `~/.config/cj-secrets.env`, with
 `CJBOARD_TOKEN`).
 
 ## Working on an issue (sessions on chijun1–4)
-Claude Code hooks (`cjboard hook`, async) already report every session to the board: the session title's issue key links
-the session to the card, sets the card's server (chijunN → sshN), notifies the user when a decision is
-needed (including a final answer that ends with a question), logs every finished turn under the memo, and detects `gh pr create` (→ PR 리뷰), a `/run ...` comment via `gh` (→ CI 테스트중) and `wt note "..."`
-(→ 자동 기록). GitHub open PR / gha-ci state also drives the stage. So you do **not** need to set server/progress yourself.
+Hooks (`cjboard hook`) link a session to the card named in its title, set the card's server, log finished turns, and notify
+the user when a decision is needed. GitHub drives the PR stages (registered, TC pushed, in review, approved, merged). Never
+set server/progress yourself. Report only what the board cannot see:
 
-What you should add: when the session's issue reaches a milestone, one short Korean line, e.g.
-```
-cjboard note CBRD-26000 "분석 완료: <한 줄 원인>"
-cjboard note CBRD-26000 "구현 완료"            # / "검증 완료: shell TC 통과" / "TC 추가 필요 여부 검토 중" / "사용자 결정 대기: A안 vs B안"
-```
-Keep it to milestones (no per-step chatter, no secrets). If `cjboard` is missing or the board is down, skip silently.
+| When | Run |
+|---|---|
+| Analysis starts | `cjboard stage KEY analysis --agents 2` |
+| Implementation starts (again) | `cjboard stage KEY implement --agents 2` |
+| Checking whether TCs must be added or changed | `cjboard stage KEY tc_review --agents 2` |
+| Changed TCs built and passed against the PR build | `cjboard stage KEY tc_ok "<which TC, result>"` |
+| No TC change needed | `cjboard stage KEY tc_none "<why>"` |
+| `/run all` finished, every failure shown unrelated to the PR | `cjboard stage KEY run_ok "<failures and why>"` |
+| `/run all` finished, a failure is caused by the PR | `cjboard stage KEY run_bad "<TC and cause>"` (alerts the user) |
+| Force-merge request draft written | `cjboard stage KEY force_draft` |
+
+- Analysis, implementation and TC review each use two agents: one does the work, the other checks it independently.
+  `--agents` is the number really used; leave it out when it was not two.
+- Report `tc_ok`, `run_ok` and `force_draft` only after checking (skills `cubrid-ci-triage`, `cubrid-force-merge-request`).
+  The board drops them when newer commits arrive, so check and report again. `run_ok` is refused while CI is unfinished.
+- Create PRs as draft without reviewers. This table gives no permission by itself: pushing, creating a PR, `/run`, comments,
+  reviewers and leaving draft still need the user's go-ahead as before.
+- Other milestones: `cjboard note KEY "<one short Korean line>"`. No per-step chatter, no secrets. If `cjboard` is missing or
+  the board is down, skip silently.
 
 ## Where things live (toolbox install)
 - data: `~/.local/share/toolbox/jira-board/data/` (`state.json` = memos/meta, daily `backups/`, `cache/`)
