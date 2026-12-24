@@ -139,6 +139,7 @@ function buildCard(issue) {
   c.progSrc = el('span', { class: 'src' });
   c.sess = el('div', { class: 'sess' });
   c.stage = el('div', { class: 'stage' });
+  c.auto = el('div', { class: 'auto', hidden: true });
   c.autolog = el('ul', { class: 'autolog', 'aria-label': '작업 로그' });
   c.logMore = el('button', { type: 'button', class: 'more', 'aria-expanded': 'false', onclick: () => { c.logOpen = !c.logOpen; paintLog(c); } });
   c.steps = STEPS.map(([val, label], idx) => {
@@ -171,7 +172,7 @@ function buildCard(issue) {
     c.summary,
     el('div', { class: 'row' }, el('label', { for: `srv-${issue.key}`, text: '서버' }), c.server, c.srvSrc),
     el('div', { class: 'row', role: 'group', 'aria-label': '진행상태' }, el('span', { class: 'lbl', text: '진행' }), el('div', { class: 'stepper' }, ...c.steps), c.progSrc),
-    c.sess,
+    c.sess, c.auto,
     el('div', { class: 'memo' }, el('div', { class: 'memo-head' }, el('span', { class: 'lbl', text: '메모' }), c.save), c.stage, c.memo, c.conf),
     c.autolog, c.logMore,
     c.chips);
@@ -254,6 +255,7 @@ function updateCard(c, issue) {
   c.stage.className = `stage s-${issue.stage || ''}`;
   c.stage.replaceChildren(el('b', { text: issue.stage_label || '' }), issue.stage_detail ? el('span', { text: issue.stage_detail }) : '');
   c.root.classList.toggle('your-turn', issue.stage === 'review_ready' || issue.stage === 'merge_ready');
+  paintAuto(c);
   syncMemo(c);
   requestAnimationFrame(() => fitTa(c.memo, 480));
   c.chips.replaceChildren();
@@ -380,7 +382,7 @@ async function loadBoard() {
     state.board = await api('/api/board'); state.boardAt = at; state.boardErr = null; state.boardLoaded = true;
     setBanner('board', state.board.source_ok === false ? `JIRA 조회 실패 (캐시 표시 중): ${state.board.error || '알 수 없는 오류'}` : null);
   } catch (e) { state.boardErr = e.message; if (!state.boardLoaded) setBanner('board', null); else setBanner('board', 'JIRA 보드 로드 실패: ' + e.message, 'err'); }
-  renderBoard(); renderFetched();
+  renderBoard(); renderFetched(); paintAutoSwitch();
 }
 
 /* ---------- PRs ---------- */
@@ -730,7 +732,7 @@ function renderWaiting(sessions) {
   $('waiting').replaceChildren(el('b', { text: `결정 대기 ${list.length}` }), ...list.map((s) => {
     const c = s.key && state.cards.get(s.key);
     return el('span', { class: 'w-item', title: `${s.title || ''}\n${s.ask || ''}`.trim() },
-      el('button', { type: 'button', class: 'w-go', disabled: !c, onclick: () => showCard(c) }, el('b', { text: `${s.server || s.host} · ${s.key || s.title || '세션'}` }), ' ' + (s.ask || '').replace(/\s+/g, ' ')),
+      el('button', { type: 'button', class: 'w-go', disabled: !c, onclick: () => { showCard(c); if (c.issue.autopilot && c.issue.autopilot.id && (s.session_id || '').startsWith(c.issue.autopilot.id)) openChat(c.key); } }, el('b', { text: `${s.server || s.host} · ${s.key || s.title || '세션'}` }), ' ' + (s.ask || '').replace(/\s+/g, ' ')),
       el('button', { type: 'button', class: 'w-x', text: '×', 'aria-label': '이 대기 표시 지우기', title: '이 대기 표시 지우기', onclick: () => api('/api/sessions/dismiss', { method: 'POST', body: { session_id: s.session_id } }).then(pollEvents).catch(() => {}) }));
   }));
 }
@@ -763,8 +765,134 @@ async function pollEvents() {
   ev.rev = d.rev;
 }
 
+/* ---------- autopilot: status on the card, chat with the session ---------- */
+const AUTO_LABEL = { queued: '대기중', starting: '세션 여는 중', running: '진행', paused: '일시정지', done: '종료', error: '실패' };
+const VIEW_LABEL = { working: '작업중', dialog: '확인 창에서 대기', idle: '차례를 마치고 대기' };
+function autoText(j) {
+  const what = j.asked && j.view !== 'working' ? '답변 기다리는 중' : j.state === 'running' ? VIEW_LABEL[j.view] || '진행' : AUTO_LABEL[j.state] || j.state;
+  return [j.host, what, j.attached ? '터미널 접속중' : '', j.why, j.error].filter(Boolean).join(' · ');
+}
+function paintAuto(c) {
+  const j = c.issue.autopilot, startable = /^CBRD-/.test(c.key) && c.issue.column === 'ANALYSIS';
+  c.auto.hidden = !j && !startable;
+  c.auto.className = 'auto' + (j && j.error ? ' bad' : '');
+  const btn = (text, fn) => el('button', { type: 'button', class: 'btn sm', text, onclick: fn });
+  const start = (text) => btn(text, () => autoPost(`/${c.key}/start`, {}).then(loadBoard).catch((e) => window.alert(e.message)));
+  c.auto.replaceChildren(el('b', { text: '자동' }), el('span', { text: j ? autoText(j) : '맡기지 않음' }),
+    !j ? start('맡기기') : j.state === 'error' ? start('다시 시도') : j.id ? btn('대화', () => openChat(c.key)) : '');
+}
+function paintAutoSwitch() {
+  const a = state.board && state.board.autopilot, b = $('btn-auto');
+  if (!a) return;
+  b.setAttribute('aria-pressed', String(a.enabled));
+  b.textContent = a.enabled ? `자동 배분 켜짐 · ${a.trial ? 1 : a.limit}건` : '자동 배분 꺼짐';
+}
+// Asks for the password when the server wants a login, then repeats the request once.
+async function autoCall(path, opts) {
+  try { return await api('/api/autopilot' + path, opts); } catch (e) {
+    if (e.status !== 401) throw e;
+    if (!await askLogin()) throw new Error('로그인이 필요합니다');
+    return api('/api/autopilot' + path, opts);
+  }
+}
+const autoPost = (path, body) => autoCall(path, { method: 'POST', body });
+let loginWait = null;
+function askLogin() {
+  if (loginWait) return loginWait;
+  loginWait = new Promise((done) => {
+    const d = $('login'), end = (ok) => { d.onclose = null; if (d.open) d.close(); $('login-pw').value = ''; loginWait = null; done(ok); };
+    $('login-err').textContent = '';
+    d.onclose = () => end(false);
+    $('login-cancel').onclick = () => end(false);
+    $('login-form').onsubmit = async (e) => {
+      e.preventDefault();
+      try { await api('/api/autopilot/login', { method: 'POST', body: { password: $('login-pw').value } }); end(true); } catch (x) { $('login-err').textContent = x.message; }
+    };
+    d.showModal(); $('login-pw').focus();
+  });
+  return loginWait;
+}
+const chat = { key: null, offset: 0, timer: 0, busy: false, drafts: new Map() };
+function openChat(key) {
+  if (chat.key === key) { $('chat-text').focus(); return; }
+  if (chat.key) chat.drafts.set(chat.key, $('chat-text').value);
+  Object.assign(chat, { key, offset: 0 });
+  $('chat-key').textContent = key; $('chat-state').textContent = '불러오는 중…'; $('chat-err').textContent = '';
+  $('chat-log').replaceChildren(); $('chat-attach-row').hidden = true; $('chat-pause').hidden = true;
+  $('chat-text').value = chat.drafts.get(key) || ''; $('chat-now').checked = false;
+  $('chat').hidden = false; document.body.classList.add('chatting'); $('chat-text').focus();
+  pollChat();
+}
+function closeChat() {
+  if (chat.key) chat.drafts.set(chat.key, $('chat-text').value);
+  chat.key = null; clearTimeout(chat.timer); $('chat').hidden = true; document.body.classList.remove('chatting');
+}
+const WHO = { user: '나', board: '보드', agent: '에이전트' };
+function chatLine(m) {
+  if (m.role === 'tool') return el('div', { class: 'm by-tool', text: m.text });
+  const body = el('div', { class: 'm-body', text: m.text });
+  const head = el('div', { class: 'm-head', text: `${WHO[m.role]} · ${m.wait ? '전달 대기' : shortTime(m.at)}` });
+  if (m.role !== 'board' || m.text.length < 300) return el('div', { class: `m by-${m.role}${m.wait ? ' wait' : ''}` }, head, body);
+  return el('details', { class: 'm by-board' }, el('summary', { text: `보드 · ${shortTime(m.at)} · ${m.text.slice(0, 80)}…` }), body);
+}
+async function pollChat() {
+  const key = chat.key;
+  clearTimeout(chat.timer);
+  if (!key) return;
+  if (chat.busy) { chat.timer = setTimeout(pollChat, 500); return; }
+  chat.busy = true;
+  let again = 3000;
+  try {
+    const first = chat.offset === 0, r = await autoCall(`/${key}/chat?offset=${chat.offset}`);
+    if (key !== chat.key) return;
+    const log = $('chat-log'), stick = first || log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+    if (r.offset < chat.offset) log.replaceChildren();
+    for (const w of log.querySelectorAll('.wait')) w.remove();
+    log.append(...r.messages.map(chatLine), ...r.outbox.map((m) => chatLine(Object.assign({ role: 'user', wait: true }, m))));
+    chat.offset = r.offset;
+    if (stick) log.scrollTop = log.scrollHeight;
+    $('chat-state').textContent = autoText(r.job);
+    $('chat-attach').textContent = r.attach; $('chat-attach-row').hidden = !r.attach;
+    const p = $('chat-pause'), paused = r.job.state === 'paused';
+    p.hidden = !paused && r.job.state !== 'running'; p.textContent = paused ? '다시 진행' : '일시정지'; p.dataset.act = paused ? 'resume' : 'pause';
+    $('chat-now-row').hidden = r.job.view !== 'working';
+    if (chat.pollErr) { chat.pollErr = false; $('chat-err').textContent = ''; }
+  } catch (e) {
+    if (key !== chat.key) return;
+    chat.pollErr = true; $('chat-err').textContent = e.message; again = 10000;
+    if (e.message === '로그인이 필요합니다') { closeChat(); return; }
+  } finally { chat.busy = false; if (key === chat.key) chat.timer = setTimeout(pollChat, again); }
+}
+async function sendChat() {
+  const key = chat.key, text = $('chat-text').value.trim();
+  if (!key || !text || chat.sending) return;
+  chat.sending = true; $('chat-err').textContent = '';
+  try {
+    await autoPost(`/${key}/say`, { text, interrupt: !$('chat-now-row').hidden && $('chat-now').checked });
+    chat.drafts.delete(key);
+    if (key === chat.key) { $('chat-text').value = ''; $('chat-now').checked = false; $('chat-log').scrollTop = $('chat-log').scrollHeight; pollChat(); }
+  } catch (e) { $('chat-err').textContent = '보내지 못했습니다: ' + e.message; } finally { chat.sending = false; }
+}
+function initAuto() {
+  $('btn-auto').addEventListener('click', async () => {
+    const a = state.board && state.board.autopilot;
+    if (!a) return;
+    if (!window.confirm(a.enabled ? '자동 배분을 끌까요? 이미 진행 중인 세션은 계속됩니다.' : 'Analysis 이슈를 자동으로 서버에 맡길까요?')) return;
+    try { await autoPost('', { enabled: !a.enabled }); loadBoard(); } catch (e) { window.alert(e.message); }
+  });
+  $('chat-close').addEventListener('click', closeChat);
+  $('chat-pause').addEventListener('click', async (e) => {
+    const act = e.target.dataset.act;
+    if (act === 'pause' && !window.confirm('하던 작업을 멈추고 일시정지할까요?')) return;
+    try { await autoPost(`/${chat.key}/${act}`, {}); pollChat(); } catch (x) { $('chat-err').textContent = x.message; }
+  });
+  $('chat-form').addEventListener('submit', (e) => { e.preventDefault(); sendChat(); });
+  $('chat-text').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); } });
+}
+
 /* ---------- init ---------- */
 function init() {
+  initAuto();
   for (const t of document.querySelectorAll('.tab')) t.addEventListener('click', () => {
     location.hash = t.dataset.view === 'prs' ? `#prs/${state.month || todayKst().slice(0, 7)}` : '#board';
   });

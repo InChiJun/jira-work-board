@@ -1,0 +1,176 @@
+"""Decisions of the autopilot. Run: python3 test_autopilot.py"""
+import agent
+import autopilot as ap
+
+bad = []
+
+
+def eq(name, got, want):
+    if got != want:
+        bad.append(name)
+        print("FAIL %s: want %r got %r" % (name, want, got))
+
+
+def sig(st, pr=None, sent=(), idle=0):
+    d = ap.directive(dict({"stage": "", "ci": "", "todo": ""}, **st), pr, {"sent": list(sent)}, idle)
+    return d and d[0]
+
+
+def issue(key, col="ANALYSIS"):
+    return {"key": key, "column": col}
+
+
+PR = {"head": "abcdef0123456789", "gha_latest_at": "T1", "reviews": [], "tcs": []}
+
+
+def rev(state, at, comments=0):
+    return {"by": "a", "state": state, "at": at, "comments": comments}
+
+
+eq("takes analysis only", ap.wanted([issue("CBRD-1"), issue("CBRD-2", "DEVELOP"), issue("APIS-3")], {}, set()), ["CBRD-1"])
+eq("known or worked on by hand", ap.wanted([issue("CBRD-1"), issue("CBRD-2")], {"CBRD-1": {}}, {"CBRD-2"}), [])
+jobs = {"A": {"host": "chijun1"}, "B": {"host": "chijun2"}}
+eq("host with least issues, then sessions", ap.choose_host(jobs, ["A", "B"], [{"host": "chijun3"}], ["chijun1", "chijun2", "chijun3", "chijun4"]), "chijun4")
+eq("only reachable hosts", ap.choose_host(jobs, ["A"], [], ["chijun1"]), "chijun1")
+eq("no host", ap.choose_host(jobs, [], [], []), None)
+eq("review frees the slot", ap.takes_slot({"state": "running"}, "pr_review"), False)
+eq("new job holds a slot", ap.takes_slot({"state": "starting"}, ""), True)
+
+eq("CI running: leave it alone", sig({"stage": "tc_push", "ci": "running"}, PR, idle=9999), None)
+eq("CI failed", sig({"stage": "tc_push", "ci": "fail", "todo": "judge_ci"}, PR), "ci:abcdef012345:T1")
+eq("CI failed, told already", sig({"stage": "tc_push", "ci": "fail", "todo": "judge_ci"}, PR, ["ci:abcdef012345:T1"]), None)
+eq("review ready: wait for the user", sig({"stage": "review_ready", "ci": "ok"}, PR, idle=9999), None)
+eq("waiting for reviewers", sig({"stage": "pr_review", "ci": "ok"}, PR, idle=9999), None)
+eq("plain approval", sig({"stage": "pr_review", "ci": "ok"}, dict(PR, reviews=[rev("APPROVED", "T2")])), None)
+eq("review comments", sig({"stage": "pr_review", "ci": "ok"}, dict(PR, reviews=[rev("APPROVED", "T2"), rev("COMMENTED", "T3", 2)])), "review:T3")
+eq("force draft", sig({"stage": "review_done", "ci": "fail", "todo": "force_draft"}, PR), "force:abcdef012345")
+eq("run all after review", sig({"stage": "review_done", "ci": "none", "todo": "run_all"}, PR), "run:abcdef012345:")
+eq("short pause is no stall", sig({"stage": "implement"}, idle=60), None)
+eq("stall", sig({"stage": "implement"}, idle=1000), "stall:implement:0")
+eq("second nudge", sig({"stage": "implement"}, sent=["stall:implement:0"], idle=1000), "stall:implement:1")
+eq("then the user", sig({"stage": "implement"}, sent=["stall:implement:0", "stall:implement:1"], idle=1000), "stuck:implement")
+
+
+seen = ["review:T3"]
+eq("older review is not new", sig({"stage": "merged", "ci": ""}, dict(PR, reviews=[rev("COMMENTED", "T2")]), seen), None)
+UP = {"chijun1": {"issues": {"K": ""}}, "chijun2": {"issues": {"K": ""}}}
+SES = [{"host": "chijun1"}]
+eq("place: least loaded", ap.place("K", {}, {}, [], SES, UP), ("chijun2", ""))
+eq("place: back to the server that has it", ap.place("K", {"host": "chijun1"}, {}, [], SES, dict(UP, chijun1={"issues": {"K": "ours"}})), ("chijun1", ""))
+eq("place: its server is away", ap.place("K", {"host": "chijun3"}, {}, [], SES, UP), ("", ""))
+eq("place: the user's own work", ap.place("K", {}, {}, [], SES, dict(UP, chijun1={"issues": {"K": "taken"}}))[0], "")
+
+
+def lines(typ, content, **kw):
+    return [(m["role"], m["text"]) for m in agent.parse_line(dict({"type": typ, "timestamp": "t", "message": {"content": content}}, **kw))]
+
+
+eq("user text", lines("user", "B로 해"), [("user", "B로 해")])
+eq("board text", lines("user", [{"type": "text", "text": "[보드] 이어서"}]), [("board", "이어서")])
+eq("notifications hidden", lines("user", "<task-notification>x</task-notification>"), [])
+eq("tool results hidden", lines("user", [{"type": "tool_result", "content": "x"}]), [])
+eq("subagent hidden", lines("assistant", [{"type": "text", "text": "x"}], isSidechain=True), [])
+eq("tool line", lines("assistant", [{"type": "tool_use", "name": "Bash", "input": {"command": "ls", "description": "List"}}]), [("tool", "Bash List")])
+eq("resume filler hidden", lines("assistant", [{"type": "text", "text": "No response requested."}]), [])
+eq("fork url", [bool(agent.FORK_RE.search(u)) for u in ("git@github.com:InChiJun/cubrid.git", "https://github.com/CUBRID/cubrid.git")], [True, False])
+
+# ---------- the whole loop, with the servers faked ----------
+import json, os, shutil, tempfile, time  # noqa: E401,E402
+import server as board  # noqa: E402
+
+tmp = tempfile.mkdtemp()
+board.set_data_dir(tmp)
+board.log = lambda m: None
+ap.init(board)
+K, SID = "CBRD-1", "s-1"
+world = {"status": "idle", "log": [], "issues": {}, "fail": None}
+
+
+def fake(host, op, body, timeout=60):
+    if op == "list":
+        return {"free_gb": 90, "issues": {k: world["issues"].get((host, k), "") for k in body["keys"]},
+                "agents": [{"sid": s, "alive": True, "status": world["status"], "attached": False} for s in body["sids"]]}
+    world["log"].append((op, host, [m["id"] for m in body.get("messages", [])]))
+    if world["fail"]:
+        raise ap.RemoteError(world["fail"])
+    return {"sid": SID, "id": "s", "tree": "/t", "sent": True, "ok": True}
+
+
+ap.remote = fake
+ap.threading.Thread = lambda target, args=(), daemon=None: type("T", (), {"start": lambda s: target(*args), "join": lambda s: None})()
+
+
+def put(name, d):
+    os.makedirs(board.CACHE, exist_ok=True)
+    with open(os.path.join(board.CACHE, name), "w") as f:
+        json.dump(d, f)
+
+
+def prs(mine=(), merged=(), tcs=()):
+    put("prs.json", {"my_prs": list(mine), "merged": list(merged), "merged_tcs": {"7": list(tcs)}})
+
+
+def job():
+    return ap.load()["jobs"].get(K)
+
+
+def ticks(n=1):
+    world["log"] = []
+    for _ in range(n):
+        ap.tick()
+    return [(x[0], x[2]) if x[2] else x[0] for x in world["log"]]
+
+
+ENG = {"number": 7, "repo": board.ENGINE_REPO, "jira_key": K, "author": board.GH_ME, "url": "u7", "title": "t", "head": "h1",
+       "draft": True, "reviews": [], "review_requests": [], "tcs": [], "state": "OPEN", "gha": {}, "run_at": None,
+       "gha_latest_at": None, "code_at": "2026-12-24T00:00:00Z"}
+put("jira.json", {"issues": [dict(issue(K), summary="x"), dict(issue("CBRD-2"), summary="y")]})
+prs()
+eq("off: nothing", (ticks(), job()), ([], None))
+ap.configure({"enabled": True})
+prs([dict(ENG, jira_key="CBRD-2")])
+eq("starts one", ticks(), ["start"])
+eq("not the issue with an open PR", sorted(ap.load()["jobs"]), [K])
+eq("running", job()["state"], "running")
+put("jira.json", {"issues": [dict(issue(K), summary="x")]})
+prs([ENG])
+ticks(2)
+ap.action(K, "say", {"text": "hi"})
+world["fail"] = "timeout"
+eq("lost answer keeps the message", (ticks(), len(job()["outbox"])), ([("send", ["u1"])], 1))
+world["fail"] = None
+eq("repeated with the same id", (ticks(), job()["outbox"]), ([("send", ["u1"])], []))
+ticks()
+ap.job_set(K, asked=True, idle_since=time.time() - 9999)
+eq("open question: not nudged", ticks(2), [])
+world["status"] = "busy"
+ticks()
+eq("answered in the terminal", job()["asked"], False)
+world["status"] = "idle"
+ticks()
+ap.job_set(K, idle_since=time.time() - 9999)
+eq("stall nudge", ticks(), [("send", ["stall:pr_open:0#1"])])
+prs([], [dict(ENG, state="MERGED", merged_at="2026-12-24T03:00:00Z")], [{"changed": 1, "state": "OPEN", "reviews": []}])
+eq("TC PR open: not finished", (ticks(2), job()["state"]), ([], "running"))
+prs([], [dict(ENG, state="MERGED", merged_at="2026-12-24T03:00:00Z")], [{"changed": 1, "state": "OPEN", "reviews": [rev("COMMENTED", "2026-12-24T04:00:00Z", 1)]}])
+eq("TC review after the engine merge", ticks(), [("send", ["review:2026-12-24T04:00:00Z"])])
+prs([], [dict(ENG, state="MERGED", merged_at="2026-12-24T03:00:00Z")], [{"changed": 1, "state": "MERGED", "reviews": []}])
+eq("all merged: finished", (ticks(2), job()["state"]), (["finish"], "done"))
+ap.action(K, "say", {"text": "one more"})
+eq("message after the end", ticks(), [("send", ["u2"])])
+ap.job_set(K, state="running", pr=7)
+prs()
+ticks()
+ap.job_set(K, gone_since=time.time() - 9999)
+eq("PR closed: paused", (ticks(), job()["state"]), ([], "paused"))
+eq("stale start does not override a pause", ap.job_set(K, was="queued", state="starting"), False)
+ap.change(lambda d: d["jobs"].clear())
+put("jira.json", {"issues": [dict(issue(K), summary="x"), dict(issue("CBRD-2"), summary="y")]})
+prs()
+world["issues"] = {("chijun3", K): "ours", ("chijun2", "CBRD-2"): "taken"}
+ap.change(lambda d: d.update(trial=False))
+eq("restart: back to its server; the user's work is left alone",
+   (ticks(), job()["host"], ap.load()["jobs"]["CBRD-2"]["state"]), (["start"], "chijun3", "error"))
+shutil.rmtree(tmp)
+print("test_autopilot: %s" % ("%d failed" % len(bad) if bad else "ok"))
+raise SystemExit(1 if bad else 0)

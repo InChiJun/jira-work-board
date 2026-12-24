@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -16,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from urllib.parse import urlparse, parse_qs
 
+import autopilot
 import stages
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -111,13 +113,13 @@ def log(msg):
     print("%s %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
 
 
-def atomic_write(path, obj):
+def atomic_write(path, obj, mode=0o644):
     """tmp file in the same dir + fsync + rename + fsync(dir): the file is either old or new, never partial."""
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=d, prefix="." + os.path.basename(path) + ".", suffix=".tmp")
     try:
-        os.fchmod(fd, 0o644)
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=1)
             f.flush()
@@ -255,6 +257,7 @@ def get_board():
     sessions = active_sessions()
     issues = []
     idx = stage_index(prs)
+    jobs = autopilot.load()["jobs"]
     for i in cache.get("issues", []):
         m = state.get(i["key"], {})
         st = stage_of(i["key"], m, prs, idx)
@@ -263,10 +266,10 @@ def get_board():
                            server_src=src_of(m, "server"),
                            stage=st["stage"], stage_label=st["label"], stage_detail=st["detail"],
                            memo=m.get("memo", ""), meta_updated_at=m.get("updated_at"),
-                           auto_log=m.get("auto_log") or [],
+                           auto_log=m.get("auto_log") or [], autopilot=autopilot.view(i["key"], jobs),
                            sessions=[x for x in sessions if x.get("key") == i["key"]]))
     return {"fetched_at": cache.get("fetched_at"), "source_ok": ok, "error": err, "state_error": state_err,
-            "columns": COLUMNS, "issues": issues}
+            "columns": COLUMNS, "issues": issues, "autopilot": autopilot.summary()}
 
 
 # ---------- PRs ----------
@@ -602,7 +605,7 @@ def read_state_for_view():
 
 
 # temp files of atomic_write(): ".<name>.<8 mkstemp chars>.tmp"
-TMP_RE = re.compile(r"^\.(state|jira|prs|done|sessions|notifications|state-\d{8})\.json\.[a-z0-9_]{8}\.tmp$")
+TMP_RE = re.compile(r"^\.(state|jira|prs|done|sessions|notifications|autopilot|auth|state-\d{8})\.json\.[a-z0-9_]{8}\.tmp$")
 TMP_MIN_AGE = 60  # seconds; never touch a temp file another process may be writing right now
 
 
@@ -875,7 +878,7 @@ def key_in(text, known, strict=False):
     return None
 
 
-def mutate_json(path, fn):
+def mutate_json(path, fn, mode=0o644):
     """Read-modify-write a small side file (sessions/notifications) under the shared data lock."""
     os.makedirs(DATA, exist_ok=True)
     with lock, open(STATE_LOCK, "a") as lf:
@@ -885,7 +888,7 @@ def mutate_json(path, fn):
             if not isinstance(d, dict):
                 d = {}
             r = fn(d)
-            atomic_write(path, d)
+            atomic_write(path, d, mode)
             return r
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
@@ -1209,12 +1212,14 @@ class H(BaseHTTPRequestHandler):
             return
         self.log_message('"%s" %s', self.requestline, code)
 
-    def send_json(self, code, obj):
+    def send_json(self, code, obj, headers=None):
         b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(b)
 
@@ -1266,6 +1271,16 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, get_done())
         if p == "/api/events":
             return self.send_json(200, get_events())
+        m = re.match(r"^/api/autopilot/([A-Z0-9-]+)/chat$", p)
+        if p == "/api/autopilot":
+            return self.send_json(200, dict(autopilot.summary(), login=self.owner()))
+        if m:
+            if not self.owner():
+                return self.send_json(401, {"error": "login required"})
+            off = (parse_qs(u.query).get("offset") or ["0"])[0]
+            if not off.isdigit():
+                return self.send_json(400, {"error": "bad offset"})
+            return self.answer(lambda: autopilot.chat(m.group(1), int(off)))
         if p == "/api/prs":
             month = (parse_qs(u.query).get("month") or [datetime.now().strftime("%Y-%m")])[0]
             if not MONTH_RE.match(month):
@@ -1306,9 +1321,34 @@ class H(BaseHTTPRequestHandler):
             log("save %s FAILED: %s" % (key, e))
             return self.send_json(500, {"error": "save failed: %s" % e})
 
+    def owner(self):
+        """The user: a logged-in browser, or a caller with the shared token. Never open, unlike token_ok()."""
+        return autopilot.logged_in(self.headers.get("Cookie")) or (bool(TOKEN) and token_ok(self))
+
     def write_call(self, fn):
+        return self.answer(lambda: fn(self.body()))
+
+    def do_login(self):
+        tok = []
+
+        def go(b):
+            tok.append(autopilot.login(b))
+            return {"ok": bool(tok[0])}
         try:
-            return self.send_json(200, fn(self.body()))
+            r = go(self.body())
+        except (ValueError, UnicodeDecodeError, AttributeError) as e:
+            return self.send_json(400, {"error": str(e)})
+        if not r["ok"]:
+            time.sleep(1)
+            return self.send_json(401, {"error": "비밀번호가 다릅니다"})
+        self.send_json(200, r, {"Set-Cookie": "cjboard=%s; Path=/api/autopilot; HttpOnly; SameSite=Strict; Max-Age=%d"
+                                              % (tok[0], autopilot.LOGIN_SECS)})
+
+    def answer(self, fn):
+        try:
+            return self.send_json(200, fn())
+        except autopilot.RemoteError as e:
+            return self.send_json(502, {"error": str(e)})
         except StateError as e:
             return self.send_json(500, {"error": str(e)})
         except (ValueError, UnicodeDecodeError, AttributeError, TypeError) as e:
@@ -1344,13 +1384,25 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": "invalid issue key"})
 
             def auto(b):
-                if not isinstance(b, dict) or set(b) - {"progress", "note", "host", "server"}:
-                    raise ValueError("fields: progress, note, host, server")
+                if not isinstance(b, dict) or set(b) - {"progress", "note", "host", "server", "refresh"}:
+                    raise ValueError("fields: progress, note, host, server, refresh")
+                if b.get("refresh"):
+                    schedule_refresh("mine", 15)
                 host = b.get("host") or ""
                 return {"ok": True, "changed": auto_update(
                     key, server=b.get("server") or None,
                     note=b.get("note"), host=host)}  # progress: accepted from older clients, now computed
             return self.write_call(auto)
+        if p == "/api/autopilot/login":
+            return self.do_login()
+        m = re.match(r"^/api/autopilot(?:/(password)|/([A-Z0-9-]+)/(start|pause|resume|say))?$", p)
+        if m:
+            # the password itself can only be set with the token, i.e. from a shell of the user
+            if not (bool(TOKEN) and token_ok(self) if m.group(1) else self.owner()):
+                return self.send_json(401, {"error": "login required"})
+            if m.group(1):
+                return self.write_call(autopilot.set_password)
+            return self.write_call(lambda b: autopilot.action(m.group(2), m.group(3), b) if m.group(2) else autopilot.configure(b))
         if p == "/api/sessions/dismiss":  # a question that no longer matters (e.g. its terminal was killed)
             return self.write_call(lambda b: dismiss_session(s_(b, "session_id", 64)))
         if p == "/api/notifications/read":
@@ -1412,12 +1464,14 @@ def main():
     os.makedirs(CACHE, exist_ok=True)
     clean_stale_tmp()
     adopt_session_servers()
+    autopilot.init(sys.modules[__name__])
     srv = ThreadingHTTPServer((a.host, a.port), H)
     print("CJ Work Board on http://%s:%d" % (a.host, a.port), flush=True)
     log("version=%s data_dir=%s auto_refresh=%s" % (VERSION, DATA, ("%ds" % AUTO_REFRESH) if AUTO_REFRESH else "off"))
     if AUTO_REFRESH:
         threading.Thread(target=auto_refresh_loop, args=(AUTO_REFRESH,), name="auto-refresh", daemon=True).start()
         threading.Thread(target=mine_refresh_loop, name="mine-refresh", daemon=True).start()
+    threading.Thread(target=autopilot.loop, name="autopilot", daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

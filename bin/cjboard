@@ -410,6 +410,69 @@ def cmd_stage(a):
     return 0
 
 
+def cmd_auto(a):
+    body = {}
+    if a.what in ("on", "off"):
+        body = {"enabled": a.what == "on"}
+    elif a.what == "limit":
+        body = {"limit": int(a.key or 0)}
+    if a.what in ("start", "pause", "resume"):
+        key = (a.key or "").upper()
+        if not KEY_RE.match(key):
+            raise Fail("give an issue key")
+        r = call(a, "POST", "/api/autopilot/%s/%s" % (key, a.what), {}, timeout=90)
+        return dump(r) if a.json else print("%s %s" % (key, (r.get("job") or {}).get("state")))
+    r = call(a, "POST" if body else "GET", "/api/autopilot", body or None)
+    if a.json:
+        return dump(r)
+    print("자동 배분 %s, 동시 %d건%s, 웹 비밀번호 %s" % ("켜짐" if r["enabled"] else "꺼짐", r["limit"],
+          " (첫 이슈가 리뷰 단계에 갈 때까지 1건)" if r["trial"] else "", "있음" if r["has_password"] else "없음 (cjboard passwd)"))
+    for i in call(a, "GET", "/api/board")["issues"]:
+        j = i.get("autopilot")
+        if j:
+            print("  %-12s %-8s %-8s %s" % (i["key"], j["state"], j["host"], j["error"] or j["why"] or i.get("stage_label") or ""))
+    return 0
+
+
+def cmd_passwd(a):
+    import getpass
+    pw = getpass.getpass("새 비밀번호 (8자 이상): ")
+    if pw != getpass.getpass("한 번 더: "):
+        raise Fail("두 번 입력한 값이 다릅니다")
+    call(a, "POST", "/api/autopilot/password", {"password": pw})
+    print("저장했습니다. 로그인돼 있던 브라우저는 모두 로그아웃됩니다")
+    return 0
+
+
+def cmd_agent(a):
+    """Runs on the server that holds the session; see agent.py."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+    import agent
+    if a.op == "rules":
+        with open(agent.RULES, encoding="utf-8") as f:
+            print(f.read())
+        return 0
+    if a.op in agent.OPS:  # called by the board: always answer JSON
+        try:
+            r = agent.OPS[a.op](json.loads(sys.stdin.read() or "{}"))
+        except Exception as e:  # noqa: BLE001
+            r = {"error": str(e)[:400] or repr(e)}
+        print(json.dumps(r))
+        return 0
+    try:
+        a.key = (a.key or "").upper()
+        note = agent.ACTS[a.op](a)
+    except agent.AgentError as e:
+        raise Fail(str(e))
+    print(note)
+    try:
+        call(a, "POST", "/api/issues/%s/auto" % a.key, {"note": note, "refresh": True,
+                                                       "host": socket.gethostname().split(".")[0]}, timeout=5)
+    except Fail:
+        pass  # done on GitHub; the board finds out at its next refresh
+    return 0
+
+
 # ---------- Claude Code hook ----------
 TITLE_CACHE = os.path.expanduser("~/.cache/cjboard/titles")
 GH_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
@@ -654,6 +717,18 @@ def main(argv=None):
     s.add_argument("text", nargs="?", help="one short line for the log")
     s.add_argument("--agents", type=int, help="number of agents working on it")
     s.set_defaults(fn=cmd_stage)
+    s = sub.add_parser("auto", parents=[common], help="autopilot: on|off|limit N|status, start|pause|resume KEY")
+    s.add_argument("what", nargs="?", default="status", choices=["status", "on", "off", "limit", "start", "pause", "resume"])
+    s.add_argument("key", nargs="?", metavar="KEY|N")
+    s.set_defaults(fn=cmd_auto)
+    s = sub.add_parser("passwd", parents=[common], help="set the password of the web chat")
+    s.set_defaults(fn=cmd_passwd)
+    s = sub.add_parser("agent", parents=[common], help="autopilot session: rules; push|pr|tc-push|run-all KEY")
+    s.add_argument("op", choices=["rules", "push", "pr", "tc-push", "run-all", "list", "start", "send", "stop", "finish", "read"])
+    s.add_argument("key", nargs="?")
+    s.add_argument("--title")
+    s.add_argument("--body-file")
+    s.set_defaults(fn=cmd_agent)
     s = sub.add_parser("hook", parents=[common], help="Claude Code hook entry point (stdin = hook JSON); silent")
     s.set_defaults(fn=cmd_hook)
 

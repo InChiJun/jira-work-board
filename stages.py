@@ -80,7 +80,8 @@ def pick(prs):
 
 
 def compute(reports, open_prs, merged_prs, merged_tcs):
-    """{"stage","label","detail","ci"}; stage "" when nothing is known."""
+    """{"stage","label","detail","ci"}; stage "" when nothing is known.  With an open PR also "todo": what a session
+    has to do about CI (judge_ci | fix_ci | run_all | force_draft | "")."""
     r = reports or {}
     act = r.get("activity") or {}
     pr = pick(open_prs)
@@ -102,12 +103,13 @@ def compute(reports, open_prs, merged_prs, merged_tcs):
     tc_ok = bool(rt) and ts(rt.get("at")) >= tc_at and (rt.get("result") == "ok" or not tcs)
     ci_text = {"running": "CI 실행중", "none": "run all 필요", "ok": "CI 통과",
                "fail": {"ok": "CI 실패는 PR과 무관", "bad": "PR 때문에 CI 실패"}.get(judged, "CI 실패 확인 필요")}[ci]
+    todo = {"none": "run_all", "fail": {"ok": "", "bad": "fix_ci"}.get(judged, "judge_ci")}.get(ci, "")
     fixing = act.get("name") == "implement" and ts(act.get("at")) > ts(pr.get("code_at"))
 
     def res(stage, detail, label=None):
         if fixing:
             detail = "수정중 · " + detail
-        return dict(out(stage, detail, label), ci=ci)
+        return dict(out(stage, detail, label), ci=ci, todo=todo)
 
     done, total, stale = review_state(pr)
     if pr.get("draft") or not total:
@@ -116,7 +118,7 @@ def compute(reports, open_prs, merged_prs, merged_tcs):
         if verified:
             return res("run_ok", "TC 검증 확인 필요")
         if act.get("name") == "tc_review" and ts(act.get("at")) > tc_at:
-            return dict(activity(act), ci=ci)
+            return dict(activity(act), ci=ci, todo=todo)
         if tcs:
             return res("tc_push", ci_text)
         return res("pr_open", "TC 필요 없음 · " + ci_text if tc_ok else "TC 검토 필요")
@@ -137,6 +139,7 @@ def compute(reports, open_prs, merged_prs, merged_tcs):
             left.append(ci_text)
         elif ci == "fail" and (r.get("force") or {}).get("head") != pr.get("head"):
             left.append("강제 merge 초안 필요")
+            todo = "force_draft"
         if not left:
             return res("merge_ready", ci_text)
         return res("review_done", " · ".join(left), "엔진·TC PR 리뷰 완료" if tcs else "엔진 PR 리뷰 완료")

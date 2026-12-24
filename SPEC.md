@@ -115,3 +115,30 @@ action `pr_create` (`gh pr create`), `run_all` (`gh` + `/run ...`) or `note` (`w
   it (`POST /api/sessions/dismiss {session_id}` clears a dead one).
 - Every finished turn of an issue-linked session is logged under the card's memo: `auto_log` entry with `kind: "turn"`
   (first non-heading line of the answer + minutes). Turns and milestones are capped at 30 each.
+
+## Autopilot (2026-12-24)
+CBRD issues that enter the ANALYSIS column are worked on by a Claude background session, up to "PR 리뷰 준비 완료", and woken
+later for reviews and CI. `autopilot.py` (board side) decides; `agent.py` (`cjboard agent <op>`, JSON over ssh) acts on the
+server that holds the session; `autopilot.md` is the rule text given to the session.
+- `data/autopilot.json` `{enabled, limit, trial, jobs: {KEY: {state, host, sid, id, tree, outbox, sent, idle_since, view, ...}}}`.
+  state: queued → starting → running → done, or paused / error. Off by default.
+- Assignment: not when the user already has a session on the issue (24 h); server with the fewest autopilot issues, then
+  sessions. chijun1–4 share one machine, so the limits are global: `limit` issues before review (default 4; 1 while `trial`,
+  i.e. until the first issue has reached review) and 40 GB free disk.
+- Start: worktree `~/worktrees/KEY`, branch KEY from `upstream/develop`; an existing folder or branch is never touched
+  (state error + alert). Worktrees of the trusted engine clone need no trust prompt.
+- Delivering a message = `claude stop`, wait until the process is gone, `claude --bg --resume SID -- TEXT` (resuming a live
+  session would start a copy). Busy session: the message waits for the end of the turn unless `interrupt`. An attached
+  terminal is dropped by a delivery, so board instructions wait while one is attached.
+- Board instructions (`directive()`, prefixed `[보드]`) are sent once per signature (head, CI time, review time), never while a
+  question is open. No progress for 15 min before review: two nudges, then an alert to the user.
+- Outward actions of the session: `cjboard agent push|pr|tc-push|run-all KEY` (fork branch without force, draft PR without
+  reviewers, `tc/pr-N`, `/run all`). No merge, approval, reviewer, other comment or JIRA change.
+- Repeats are safe: message ids are remembered on the agent host, a start is pinned to the server that already has it, and
+  an issue with a branch or worktree of the user on any server is refused. PR closed without a merge: paused + alert.
+- Merged, TC PRs too: session stopped, untracked `build*` folders and `KEY-install` of its worktree removed; sources and conversation stay.
+- API (login cookie or `X-CJBoard-Token`; never open): `POST /api/autopilot {enabled?, limit?}`,
+  `POST /api/autopilot/<KEY>/start|pause|resume|say {text, interrupt?}`, `GET /api/autopilot/<KEY>/chat?offset=`.
+  `GET /api/autopilot` and the status on the cards are public. `POST /api/autopilot/login {password}`;
+  `POST /api/autopilot/password` needs the token (`cjboard passwd`). `data/auth.json` (0600) holds a PBKDF2 hash and login
+  token hashes (30 days). The page is plain http: use a password that is used nowhere else.

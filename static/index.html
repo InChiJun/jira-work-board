@@ -15,6 +15,7 @@
   </nav>
   <div class="top-right">
     <div class="fetched" id="fetched" aria-live="polite"></div>
+    <button class="btn auto-sw" id="btn-auto" type="button" aria-pressed="false" title="Analysis 이슈를 서버에 자동으로 맡깁니다">자동 배분</button>
     <div class="bell-wrap">
       <button class="btn bell" id="btn-bell" type="button" aria-haspopup="true" aria-expanded="false" aria-label="알림" title="결정이 필요한 일">🔔<span class="bell-n" id="bell-n" hidden></span></button>
       <div class="noti-panel" id="noti-panel" hidden>
@@ -96,6 +97,22 @@
     <div id="done-list" class="done-list"></div>
   </section>
 </main>
+<aside id="chat" class="chat" aria-label="담당 에이전트와 대화" hidden>
+  <header class="chat-head"><div><b id="chat-key"></b><span id="chat-state" role="status"></span></div>
+    <button class="btn sm" id="chat-pause" type="button"></button><button class="btn sm" id="chat-close" type="button" aria-label="대화 닫기">×</button></header>
+  <div class="chat-attach" id="chat-attach-row" hidden>터미널: <code id="chat-attach"></code></div>
+  <div class="chat-log" id="chat-log" tabindex="0"></div>
+  <form class="chat-form" id="chat-form">
+    <textarea id="chat-text" rows="3" maxlength="8000" placeholder="답변이나 지시 (Enter 전송, Shift+Enter 줄바꿈)" aria-label="보낼 말"></textarea>
+    <div class="chat-acts"><label id="chat-now-row"><input type="checkbox" id="chat-now"> 작업을 중단하고 바로 전달</label><button class="btn primary" type="submit">보내기</button></div>
+    <p class="chat-err" id="chat-err" role="alert"></p>
+  </form>
+</aside>
+<dialog id="login" class="login"><form id="login-form" method="dialog"><b>로그인</b>
+  <p>세션과 대화하거나 자동 배분을 바꾸려면 비밀번호가 필요합니다.</p>
+  <input type="password" id="login-pw" autocomplete="current-password" aria-label="비밀번호" required>
+  <p class="chat-err" id="login-err" role="alert"></p>
+  <div class="chat-acts"><button class="btn" id="login-cancel" type="button">취소</button><button class="btn primary" type="submit">로그인</button></div></form></dialog>
 <script src="/static/app.js"></script>
 </body>
 </html>

@@ -1,0 +1,328 @@
+"""Claude background sessions of the autopilot, on the server where they run (`cjboard agent ...`).
+
+start/send/list/read/finish are called by the board over ssh with JSON on stdin and answer JSON.
+push/pr/tc-push/run-all are called by the session itself: the only outward actions it may do unasked, each checked here.
+"""
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+
+HOME = os.path.expanduser("~")
+ENGINE = os.path.join(HOME, "workspace/cubrid")
+TREES = os.path.join(HOME, "worktrees")
+STATE = os.path.join(HOME, ".local/state/cjboard-agent")
+RULES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "autopilot.md")
+KEY_RE = re.compile(r"^CBRD-\d+$")
+SID_RE = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+REPO = "CUBRID/cubrid"
+FORK_RE = re.compile(r"[:/]InChiJun/cubrid(\.git)?$")
+TC_RE = re.compile(r"[:/]CUBRID/(cubrid-testcases|cubrid-testcases-private-ex)(\.git)?$")
+BOARD_MARK = "[보드] "
+# A guard against slips, not a sandbox (`git -C x push`, `gh api` get past prefix rules); autopilot.md states the limits.
+DENY = ["AskUserQuestion", "Bash(git push:*)"] \
+    + ["Bash(gh pr %s:*)" % x for x in ("merge", "review", "ready", "edit", "comment", "create", "close")] \
+    + ["Bash(cjboard %s:*)" % x for x in ("auto", "passwd", "agent start", "agent send", "agent stop", "agent finish")]
+ALLOW = ["Bash(cjboard %s:*)" % x for x in ("stage", "note", "issue", "prs", "refresh", "agent rules", "agent push", "agent pr",
+                                            "agent tc-push", "agent run-all")]
+
+
+class AgentError(Exception):
+    pass
+
+
+def env():
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
+    e["PATH"] = os.path.join(HOME, ".local/bin") + ":/usr/local/bin:/usr/bin:/bin:" + e.get("PATH", "")
+    return e
+
+
+def sh(args, cwd=None, timeout=60, check=True):
+    p = subprocess.run(args, cwd=cwd, env=env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, universal_newlines=True, timeout=timeout)
+    if check and p.returncode != 0:
+        raise AgentError("%s: %s" % (" ".join(args[:4]), p.stdout.strip()[-400:]))
+    return p.stdout
+
+
+def need_key(key):
+    if not KEY_RE.match(key or ""):
+        raise AgentError("invalid issue key: %s" % key)
+    return key
+
+
+# ---------- sessions ----------
+def agents():
+    out = sh(["claude", "agents", "--json", "--all"], cwd=HOME)
+    return [x for x in json.loads(out[out.index("["):]) if x.get("sessionId")]
+
+
+def find(sid):
+    return next((x for x in agents() if x["sessionId"] == sid), None)
+
+
+def attached(short):
+    return subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", r"claude attach %s" % short],
+                          stdout=subprocess.DEVNULL).returncode == 0
+
+
+def owner_of(key):
+    """Who works on an issue on this server: ours (autopilot), taken (a folder or branch of the user), or ""."""
+    if record(key).get("tree"):
+        return "ours"
+    kre = re.compile(r"(?<![A-Z])%s(?!\d)" % re.escape(key))
+    names = sh(["git", "-C", ENGINE, "branch", "--format=%(refname:short)"]).split() + \
+        (os.listdir(TREES) if os.path.isdir(TREES) else [])
+    return "taken" if any(kre.search(n) for n in names) else ""
+
+
+def op_list(b):
+    du = shutil.disk_usage(HOME)
+    return {"free_gb": du.free // 2 ** 30, "issues": {k: owner_of(need_key(k)) for k in b.get("keys") or []}, "agents": [
+        {"sid": x["sessionId"], "id": x.get("id"), "alive": bool(x.get("pid")), "status": x.get("status") or "",
+         "waiting_for": x.get("waitingFor") or "", "attached": bool(x.get("pid")) and attached(x.get("id") or "-")}
+        for x in agents() if x.get("kind") == "background" and x["sessionId"] in set(b.get("sids") or [])]}
+
+
+def stop(x):
+    """Stop a background session and wait until it is really gone: resuming earlier starts a second copy."""
+    sh(["claude", "stop", x["id"]], cwd=HOME, check=False)
+    for _ in range(60):
+        cur = find(x["sessionId"])
+        if not (cur and cur.get("pid")) and not (x.get("pid") and os.path.exists("/proc/%d" % x["pid"])):
+            time.sleep(1)
+            return
+        time.sleep(0.5)
+    raise AgentError("the session did not stop")
+
+
+class Lock(object):
+    def __init__(self, name):
+        os.makedirs(STATE, exist_ok=True)
+        self.f = open(os.path.join(STATE, name + ".lock"), "a")
+
+    def __enter__(self):
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+def record(key, obj=None):
+    path = os.path.join(STATE, key + ".json")
+    if obj is None:
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(obj, f)
+    os.replace(path + ".tmp", path)
+    return obj
+
+
+def op_start(b):
+    key = need_key(b.get("key"))
+    tree = os.path.join(TREES, key)
+    with Lock(key):
+        rec = record(key)
+        if rec.get("sid"):
+            return rec  # the board asked again after losing the answer
+        if not rec.get("tree"):
+            if os.path.exists(tree):
+                raise AgentError("%s 가 이미 있습니다. 직접 만든 작업 폴더라 건드리지 않았습니다" % tree)
+            if sh(["git", "-C", ENGINE, "branch", "--list", key]).strip():
+                raise AgentError("%s 브랜치가 이미 있습니다. 직접 하던 작업으로 보고 시작하지 않았습니다" % key)
+            os.makedirs(TREES, exist_ok=True)
+            sh(["git", "-C", ENGINE, "fetch", "-q", "upstream", "develop"], timeout=300)
+            record(key, {"tree": tree})
+        if not os.path.exists(os.path.join(tree, ".git")):
+            sh(["git", "-C", ENGINE, "worktree", "add", "-q", "--no-track", "-b", key, tree, "upstream/develop"], timeout=300)
+        x = next((x for x in agents() if x.get("cwd") == tree and x.get("kind") == "background"), None)
+        if x:  # started before, but the answer was lost
+            return record(key, {"tree": tree, "sid": x["sessionId"], "id": x["id"]})
+        out = sh(["claude", "--bg", "-n", key + " 자동", "--permission-mode", "auto", "--allowedTools"] + ALLOW
+                 + ["--disallowedTools"] + DENY + ["--", b["text"]], cwd=tree, timeout=120)
+        m = re.search(r"backgrounded \S+ ([0-9a-f]+)", out)
+        x = next((x for x in agents() if m and x.get("id") == m.group(1)), None)
+        if not x:
+            raise AgentError("세션이 열리지 않았습니다: " + out.strip()[-300:])
+        return record(key, {"tree": tree, "sid": x["sessionId"], "id": x["id"]})
+
+
+def op_send(b):
+    """Deliver messages [{id, text}] as one turn. {"sent": false} when the session is busy and `interrupt` is not set.
+    Delivered ids are remembered here, so a repeat after a lost answer is not delivered again."""
+    sid = b.get("sid") or ""
+    if not SID_RE.match(sid) or not b.get("messages"):
+        raise AgentError("sid and messages required")
+    with Lock(sid):
+        got = record(sid).get("got") or []
+        new = [m for m in b["messages"] if m["id"] not in got]
+        if not new:
+            return {"sent": True}
+        text = "\n\n".join(m["text"] for m in new)
+        for _ in range(3):
+            x = find(sid)
+            if x and x.get("pid"):
+                if x.get("status") == "busy" and not b.get("interrupt"):
+                    return {"sent": False}
+                stop(x)
+            out = sh(["claude", "--bg", "--resume", sid, "--", text], cwd=b.get("tree") or HOME, timeout=120)
+            m = re.search(r"started a copy as ([0-9a-f]+)", out)
+            if not m:
+                if "backgrounded" not in out and "woke session" not in out:
+                    raise AgentError("메시지를 전달하지 못했습니다: " + out.strip()[-300:])
+                record(sid, {"got": (got + [m["id"] for m in new])[-300:]})
+                return {"sent": True}
+            sh(["claude", "stop", m.group(1)], cwd=HOME, check=False)
+            sh(["claude", "rm", m.group(1)], cwd=HOME, check=False)
+            time.sleep(2)
+        raise AgentError("세션이 완전히 멈추지 않아 메시지를 전달하지 못했습니다")
+
+
+def op_stop(b):
+    x = find(b.get("sid") or "")
+    if x and x.get("pid"):
+        with Lock(x["sessionId"]):
+            stop(x)
+    return {"ok": True}
+
+
+def op_finish(b):
+    """After the merge: stop the session and free its build output. Sources and the conversation stay."""
+    op_stop(b)
+    tree, freed = record(need_key(b.get("key"))).get("tree"), 0
+    if tree and os.path.dirname(tree) == TREES:
+        for d in glob.glob(os.path.join(tree, "build*")) + [tree + "-install"]:
+            tracked = d.startswith(tree + "/") and sh(["git", "-C", tree, "ls-files", "--", d], check=False).strip()
+            if os.path.isdir(d) and not os.path.islink(d) and not tracked:
+                shutil.rmtree(d, ignore_errors=True)
+                freed += 1
+    return {"ok": True, "removed": freed}
+
+
+# ---------- transcript ----------
+def parse_line(d):
+    """Transcript entry -> chat messages [{role: user|board|agent|tool, text, at}]"""
+    if d.get("isMeta") or d.get("isSidechain") or d.get("type") not in ("user", "assistant"):
+        return []
+    c, at, out = (d.get("message") or {}).get("content"), d.get("timestamp"), []
+    for x in [{"type": "text", "text": c}] if isinstance(c, str) else c if isinstance(c, list) else []:
+        if x.get("type") == "text":
+            t = re.sub(r"<system-reminder>.*?</system-reminder>", "", x.get("text") or "", flags=re.S).strip()
+            if not t or t == "No response requested." or (d["type"] == "user" and t.startswith("<")):
+                continue
+            role = "agent" if d["type"] == "assistant" else "board" if t.startswith(BOARD_MARK) else "user"
+            out.append({"role": role, "text": t[len(BOARD_MARK):] if role == "board" else t, "at": at})
+        elif x.get("type") == "tool_use":
+            i = x.get("input") or {}
+            what = i.get("description") or i.get("file_path") or i.get("pattern") or i.get("command") or i.get("skill") or ""
+            out.append({"role": "tool", "text": ("%s %s" % (x.get("name"), what)).strip()[:160], "at": at})
+    return out
+
+
+def op_read(b):
+    sid, off = b.get("sid") or "", max(0, int(b.get("offset") or 0))
+    if not SID_RE.match(sid):
+        raise AgentError("bad session id")
+    paths = glob.glob(os.path.join(HOME, ".claude/projects/*/%s.jsonl" % sid))
+    if not paths:
+        return {"offset": 0, "messages": []}
+    path = max(paths, key=os.path.getmtime)
+    msgs = []
+    with open(path, "rb") as f:
+        if os.path.getsize(path) < off:
+            off = 0
+        f.seek(off)
+        data = f.read()
+    end = data.rfind(b"\n") + 1
+    for line in data[:end].splitlines():
+        try:
+            msgs += parse_line(json.loads(line.decode("utf-8")))
+        except (ValueError, AttributeError):
+            pass
+    return {"offset": off + end, "messages": msgs[-300:]}
+
+
+# ---------- actions of the session ----------
+def git(cwd, *a, **kw):
+    return sh(["git", "-C", cwd] + list(a), **kw).strip()
+
+
+def my_pr(key):
+    prs = json.loads(sh(["gh", "pr", "list", "-R", REPO, "--author", "@me", "--head", key, "--state", "open",
+                         "--json", "number,url,isDraft"]))
+    return prs[0] if prs else None
+
+
+def own_tree(key):
+    rec = record(need_key(key))
+    if not rec.get("sid"):
+        raise AgentError("%s is not an autopilot issue on this server" % key)
+    return rec["tree"]
+
+
+def act_push(a):
+    tree = own_tree(a.key)
+    if git(tree, "rev-parse", "--abbrev-ref", "HEAD") != a.key:
+        raise AgentError("the worktree must be on branch " + a.key)
+    if not FORK_RE.search(git(tree, "remote", "get-url", "--push", "origin")):
+        raise AgentError("origin is not the InChiJun/cubrid fork")
+    if not git(tree, "rev-list", "-1", "upstream/develop..HEAD"):
+        raise AgentError("no commit to push")
+    sh(["git", "-C", tree, "push", "origin", "refs/heads/%s:refs/heads/%s" % (a.key, a.key)], timeout=300)
+    return "%s push: %s" % (a.key, git(tree, "log", "-1", "--format=%h %s"))
+
+
+def act_pr(a):
+    own_tree(a.key)
+    pr = my_pr(a.key)
+    if pr:
+        raise AgentError("PR already open: " + pr["url"])
+    if not (a.title or "").startswith("[%s] " % a.key):
+        raise AgentError("title must start with [%s]" % a.key)
+    if not a.body_file or not os.path.getsize(a.body_file):
+        raise AgentError("--body-file required")
+    out = sh(["gh", "pr", "create", "-R", REPO, "--base", "develop", "--head", "InChiJun:" + a.key, "--draft",
+              "--title", a.title, "--body-file", a.body_file], timeout=120)
+    return "PR 올림 (draft) " + out.strip().splitlines()[-1]
+
+
+def act_tc_push(a):
+    own_tree(a.key)
+    pr = my_pr(a.key)
+    if not pr:
+        raise AgentError("no open engine PR for " + a.key)
+    top = git(os.getcwd(), "rev-parse", "--show-toplevel")
+    m = TC_RE.search(git(top, "remote", "get-url", "--push", "origin"))
+    if not m:
+        raise AgentError("run this inside a worktree of cubrid-testcases or cubrid-testcases-private-ex")
+    branch = "tc/pr-%d" % pr["number"]
+    git(top, "fetch", "-q", "origin", branch, timeout=300)
+    if git(top, "merge-base", "HEAD", "FETCH_HEAD") != git(top, "rev-parse", "FETCH_HEAD"):
+        raise AgentError("HEAD must be built on top of origin/%s" % branch)
+    sh(["git", "-C", top, "push", "origin", "HEAD:refs/heads/" + branch], timeout=300)
+    return "TC push: %s %s" % (m.group(1), git(top, "log", "-1", "--format=%h %s"))
+
+
+def act_run_all(a):
+    own_tree(a.key)
+    pr = my_pr(a.key)
+    if not pr:
+        raise AgentError("no open engine PR for " + a.key)
+    last = os.path.join(STATE, a.key + ".run")
+    if os.path.exists(last) and time.time() - os.path.getmtime(last) < 900:
+        raise AgentError("/run all was posted less than 15 minutes ago")
+    sh(["gh", "pr", "comment", str(pr["number"]), "-R", REPO, "--body", "/run all"])
+    open(last, "w").close()
+    return "CI 실행 (/run all) " + pr["url"]
+
+
+OPS = {"list": op_list, "start": op_start, "send": op_send, "stop": op_stop, "finish": op_finish, "read": op_read}
+ACTS = {"push": act_push, "pr": act_pr, "tc-push": act_tc_push, "run-all": act_run_all}
