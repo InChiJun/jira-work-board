@@ -122,6 +122,7 @@ later for reviews and CI. `autopilot.py` (board side) decides; `agent.py` (`cjbo
 server that holds the session; `autopilot.md` is the rule text given to the session.
 - `data/autopilot.json` `{enabled, limit, trial, jobs: {KEY: {state, host, sid, id, tree, outbox, sent, idle_since, view, ...}}}`.
   state: queued → starting → running → done, or paused / error. Off by default.
+- While on, JIRA is re-read every 10 min.
 - Assignment: not when the user already has a session on the issue (24 h); server with the fewest autopilot issues, then
   sessions. chijun1–4 share one machine, so the limits are global: `limit` issues before review (default 4; 1 while `trial`,
   i.e. until the first issue has reached review) and 40 GB free disk.

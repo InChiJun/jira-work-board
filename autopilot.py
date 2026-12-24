@@ -20,6 +20,7 @@ HOSTS = {"chijun%d" % n: "192.168.4.16%d" % n for n in (1, 2, 3, 4)}
 AGENT_CMD = os.environ.get("CJBOARD_AGENT_CMD")  # tests: run this instead of ssh
 KEY_RE = re.compile(r"^CBRD-\d+$")
 TICK = 20
+BOARD_SECS = 600  # JIRA is read this often while the autopilot is on
 MIN_FREE_GB = 40
 STALL_SECS = 15 * 60
 MAX_NUDGES = 2
@@ -28,6 +29,7 @@ LOGIN_SECS = 30 * 86400
 BEFORE_REVIEW = ("", "analysis", "implement", "pr_open", "tc_review", "tc_push", "run_ok")
 MARK = "[보드] "
 wake = threading.Event()
+_board_try = [0]
 
 
 class RemoteError(Exception):
@@ -373,6 +375,9 @@ def loop():
         wake.wait(3 if any(j.get("outbox") for j in load()["jobs"].values()) else TICK)
         wake.clear()
         try:
+            if load()["enabled"] and min(B.cache_age("board") or 1e9, time.time() - _board_try[0]) >= BOARD_SECS:
+                _board_try[0] = time.time()
+                B.refresh("board", "autopilot")
             tick()
         except Exception as e:  # noqa: BLE001
             B.log("autopilot FAILED: %r" % e)
