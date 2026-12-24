@@ -20,6 +20,7 @@ HOSTS = {"chijun%d" % n: "192.168.4.16%d" % n for n in (1, 2, 3, 4)}
 AGENT_CMD = os.environ.get("CJBOARD_AGENT_CMD")  # tests: run this instead of ssh
 KEY_RE = re.compile(r"^CBRD-\d+$")
 TICK = 20
+MOVE_SECS = 7 * 86400  # an older merge says nothing about the present state of an issue
 BOARD_SECS = 600  # JIRA is read this often while the autopilot is on
 MIN_FREE_GB = 40
 STALL_SECS = 15 * 60
@@ -30,6 +31,7 @@ BEFORE_REVIEW = ("", "analysis", "implement", "pr_open", "tc_review", "tc_push",
 MARK = "[보드] "
 wake = threading.Event()
 _board_try = [0]
+_move_retry = {}  # (KEY, column) -> not before this time
 
 
 class RemoteError(Exception):
@@ -99,6 +101,20 @@ def directive(st, pr, job, idle_secs):
             return "stall:%s:%d" % (stage, n), ("작업이 멈춰 있다. 규칙의 단계에 따라 이어서 진행해라. 사용자의 결정이 필요하면 "
                                                "질문 한 줄로 끝내고, 사용자가 기다리라고 했다면 그대로 멈춰라.")
         return "stuck:" + stage, ""  # tell the user instead
+    return None
+
+
+def jira_move(issue, st, e, merged_tcs, moved, now):
+    """(transition, target column, mark) when the work is ahead of the JIRA status, or None. Each mark is used once, so a
+    status the user sets back by hand stays. Never backward, and never to Resolved."""
+    if issue["column"] in ("CONFIRMED", "ANALYSIS"):
+        if (st["stage"] == "implement" or e["my_prs"]) and "develop" not in moved:
+            return "Start Develop", "DEVELOP", "develop"
+    elif issue["column"] == "DEVELOP" and st["stage"] == "merged" and not st["detail"]:  # detail: a TC PR is still open
+        pr = max(e["merged"], key=lambda p: stages.ts(p.get("merged_at")))
+        mark = "handover:%d" % pr["number"]
+        if mark not in moved and str(pr["number"]) in merged_tcs and now - stages.ts(pr.get("merged_at")) < MOVE_SECS:
+            return "Accept the fix", "HANDOVER", mark
     return None
 
 
@@ -371,6 +387,43 @@ def tick():
         threading.Thread(target=start_job, args=(k, host, (by_key.get(k) or {}).get("summary", "")), daemon=True).start()
 
 
+def moves():
+    """{KEY: (issue, move)} for the issues of the board whose JIRA status is behind the work."""
+    prs = B.read_json(os.path.join(B.CACHE, "prs.json"), {})
+    state, idx, moved = B.read_state_for_view()[0], B.stage_index(prs), load().get("moved") or {}
+    out = {}
+    for i in B.read_json(os.path.join(B.CACHE, "jira.json"), {}).get("issues", []):
+        k = i["key"]
+        mv = jira_move(i, B.stage_of(k, state.get(k, {}), prs, idx), idx.get(k) or {"my_prs": [], "merged": []},
+                       prs.get("merged_tcs") or {}, moved.get(k) or [], time.time())
+        if mv and _move_retry.get((k, mv[1]), 0) <= time.time():
+            out[k] = (i, mv)
+    return out
+
+
+def sync_jira():
+    """Move issues to Develop when the implementation starts and to Handover when the engine and TC PRs are merged."""
+    if not load().get("jira") or not moves():
+        return
+    if not B.refresh("board", "jira-move")["ok"]:  # the user may have moved it since the last read
+        return
+    for key, (issue, (name, column, mark)) in moves().items():
+        try:
+            B.run(["cubrid-jira", "transition", key, "--to", name, "--yes", "--output", "json"])
+        except Exception as e:  # noqa: BLE001
+            first = (key, column) not in _move_retry
+            _move_retry[(key, column)] = time.time() + BOARD_SECS
+            B.log("autopilot: jira %s -> %s: %s" % (key, column, e))
+            B.refresh("board", "jira-move")
+            now_at = {i["key"]: i["column"] for i in B.read_json(os.path.join(B.CACHE, "jira.json"), {}).get("issues", [])}
+            if first and now_at.get(key) == issue["column"]:
+                alert(key, "JIRA 상태 변경 실패", "%s(으)로 바꾸지 못했습니다: %s" % (column.capitalize(), str(e)[:200]))
+            continue
+        change(lambda d: d.setdefault("moved", {}).setdefault(key, []).append(mark))
+        B.auto_update(key, note="JIRA 상태 변경: %s → %s" % (issue["status"], column.capitalize()), host="")
+        B.refresh("board", "jira-move")
+
+
 def loop():
     def reset(d):  # a start that was cut off by a restart is repeated; `agent start` returns the session if it exists
         for j in d["jobs"].values():
@@ -385,6 +438,7 @@ def loop():
                 _board_try[0] = time.time()
                 B.refresh("board", "autopilot")
             tick()
+            sync_jira()
         except Exception as e:  # noqa: BLE001
             B.log("autopilot FAILED: %r" % e)
 
@@ -400,16 +454,18 @@ def view(key, jobs):
 
 def summary():
     d = load()
-    return {"enabled": d["enabled"], "limit": d["limit"], "has_password": bool(B.read_json(AUTH, {}).get("hash"))}
+    return {"enabled": d["enabled"], "limit": d["limit"], "jira": bool(d.get("jira")), "has_password": bool(B.read_json(AUTH, {}).get("hash"))}
 
 
 def configure(b):
     if "enabled" in b and not isinstance(b["enabled"], bool):
         raise ValueError("enabled must be true or false")
+    if "jira" in b and not isinstance(b["jira"], bool):
+        raise ValueError("jira must be true or false")
     n = b.get("limit")
     if n is not None and (not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 8):
         raise ValueError("limit must be 1-8")
-    change(lambda d: d.update({k: b[k] for k in ("enabled", "limit") if k in b}))
+    change(lambda d: d.update({k: b[k] for k in ("enabled", "limit", "jira") if k in b}))
     wake.set()
     return summary()
 

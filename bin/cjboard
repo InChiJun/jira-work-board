@@ -416,6 +416,10 @@ def cmd_auto(a):
         body = {"enabled": a.what == "on"}
     elif a.what == "limit":
         body = {"limit": int(a.key or 0)}
+    elif a.what == "jira":
+        if a.key not in ("on", "off"):
+            raise Fail("jira on|off")
+        body = {"jira": a.key == "on"}
     if a.what in ("start", "pause", "resume"):
         key = (a.key or "").upper()
         if not KEY_RE.match(key):
@@ -425,7 +429,8 @@ def cmd_auto(a):
     r = call(a, "POST" if body else "GET", "/api/autopilot", body or None)
     if a.json:
         return dump(r)
-    print("자동 배분 %s, 동시 %d건, 웹 비밀번호 %s" % ("켜짐" if r["enabled"] else "꺼짐", r["limit"],
+    print("자동 배분 %s, 동시 %d건, JIRA 상태 변경 %s, 웹 비밀번호 %s" % ("켜짐" if r["enabled"] else "꺼짐", r["limit"],
+          "켜짐" if r["jira"] else "꺼짐",
           "있음" if r["has_password"] else "없음 (cjboard passwd)"))
     for i in call(a, "GET", "/api/board")["issues"]:
         j = i.get("autopilot")
@@ -717,9 +722,9 @@ def main(argv=None):
     s.add_argument("text", nargs="?", help="one short line for the log")
     s.add_argument("--agents", type=int, help="number of agents working on it")
     s.set_defaults(fn=cmd_stage)
-    s = sub.add_parser("auto", parents=[common], help="autopilot: on|off|limit N|status, start|pause|resume KEY")
-    s.add_argument("what", nargs="?", default="status", choices=["status", "on", "off", "limit", "start", "pause", "resume"])
-    s.add_argument("key", nargs="?", metavar="KEY|N")
+    s = sub.add_parser("auto", parents=[common], help="autopilot: on|off|limit N|jira on|off|status, start|pause|resume KEY")
+    s.add_argument("what", nargs="?", default="status", choices=["status", "on", "off", "limit", "jira", "start", "pause", "resume"])
+    s.add_argument("key", nargs="?", metavar="KEY|N|on|off")
     s.set_defaults(fn=cmd_auto)
     s = sub.add_parser("passwd", parents=[common], help="set the password of the web chat")
     s.set_defaults(fn=cmd_passwd)

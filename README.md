@@ -39,7 +39,7 @@ Server URL: `--url` / `CJBOARD_URL` (default `http://127.0.0.1:8790`). Agent ski
 (`npx skills add InChiJun/jira-work-board`).
 
 ## Read-only
-JIRA is only queried (`cubrid-jira jql`), GitHub only via `gh api graphql` search queries.
+JIRA is only queried (`cubrid-jira jql`), except for the two status moves of `cjboard auto jira on` (SPEC.md, Autopilot), GitHub only via `gh api graphql` search queries.
 No transition/comment/update/review calls exist. The only thing written is local:
 `data/state.json` (per-issue server/progress/memo, never pruned; atomic tmp+fsync+rename writes under an
 `flock` on `data/.state.lock`, so several processes may share a data dir; daily backup in `data/backups/`) and

@@ -23,7 +23,7 @@ jira-board/
    Output: one-line JSON of /rest/api/2/search (`issues[].key`, `issues[].fields.summary`, `.fields.status.{id,name}`, `.fields.priority.name`, `.fields.issuetype.name`, `.fields.updated`).
    Column mapping by **status id** (from board config): OPEN = {1, 100201}; CONFIRMED = {100101}; ANALYSIS = {100301}; DEVELOP = {100302}; HANDOVER = {100303}. Unknown id → OPEN column (and keep the raw status name).
    Issue URL: `https://jira.cubrid.org/browse/<KEY>`.
-   **Read-only. Never call transition/comment/update.**
+   The board writes to JIRA only through `sync_jira()` (see Autopilot): two status transitions. Never comment/update.
 
 2. **PRs**. Intended source: team PR calendar `http://192.168.4.2:8770/?month=YYYY-MM&state=open&member=InChiJun&scope=all`.
    That host is currently NOT reachable from this server (connection refused on all ports), and its response format is unknown.
@@ -120,7 +120,7 @@ action `pr_create` (`gh pr create`), `run_all` (`gh` + `/run ...`) or `note` (`w
 CBRD issues that enter the ANALYSIS column are worked on by a Claude background session, up to "PR 리뷰 준비 완료", and woken
 later for reviews and CI. `autopilot.py` (board side) decides; `agent.py` (`cjboard agent <op>`, JSON over ssh) acts on the
 server that holds the session; `autopilot.md` is the rule text given to the session.
-- `data/autopilot.json` `{enabled, limit, jobs: {KEY: {state, host, sid, id, tree, outbox, sent, idle_since, view, ...}}}`.
+- `data/autopilot.json` `{enabled, limit, jira, moved, jobs: {KEY: {state, host, sid, id, tree, outbox, sent, idle_since, view, ...}}}`.
   state: queued → starting → running → done, or paused / error. Off by default.
 - While on, JIRA is re-read every 10 min.
 - Assignment: not when the user already has a session on the issue (24 h); server with the fewest autopilot issues, then
@@ -138,6 +138,11 @@ server that holds the session; `autopilot.md` is the rule text given to the sess
   question is open. No progress for 15 min before review: two nudges, then an alert to the user.
 - Outward actions of the session: `cjboard agent push|pr|tc-push|run-all KEY` (fork branch without force, draft PR without
   reviewers, `tc/pr-N`, `/run all`). No merge, approval, reviewer, other comment or JIRA change.
+- JIRA status (`cjboard auto jira on|off`, off by default; independent of the assignment switch): the board moves any issue of
+  the board, autopilot or not, Confirmed/Analysis → Develop when the stage is `implement` or an engine PR is open, and
+  Develop → Handover when the engine PR (within 7 days) and its changed TC PRs are merged. JIRA is re-read right before.
+  Each move is done once per issue / merged PR (`moved` in `data/autopilot.json`), so a status set back by hand stays.
+  Never backward and never Resolved. A failure is retried every 10 min; the user is told once.
 - Repeats are safe: message ids are remembered on the agent host, a start is pinned to the server that already has it, and
   an issue with a branch or worktree of the user on any server is refused. PR closed without a merge: paused + alert.
 - Merged, TC PRs too: session stopped, untracked `build*` folders and `KEY-install` of its worktree removed; sources and conversation stay.

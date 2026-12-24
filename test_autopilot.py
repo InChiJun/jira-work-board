@@ -174,6 +174,65 @@ ap.configure({"limit": 4})
 world["issues"] = {("chijun3", K): "ours", ("chijun2", "CBRD-2"): "taken"}
 eq("restart: back to its server; the user's work is left alone",
    (ticks(), job()["host"], ap.load()["jobs"]["CBRD-2"]["state"]), (["start"], "chijun3", "error"))
+
+# ---------- JIRA status ----------
+M7 = dict(ENG, state="MERGED", merged_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+
+
+def mv(col, stage, mine=(), merged=(), detail="", tcs=None, moved=(), later=0):
+    m = ap.jira_move({"column": col}, {"stage": stage, "detail": detail}, {"my_prs": list(mine), "merged": list(merged)},
+                     {"7": []} if tcs is None else tcs, moved, time.time() + later)
+    return m and m[1]
+
+
+eq("analysis stays", mv("ANALYSIS", "analysis"), None)
+eq("implementation starts", mv("ANALYSIS", "implement"), "DEVELOP")
+eq("open PR", mv("CONFIRMED", "tc_push", [ENG]), "DEVELOP")
+eq("moved back by hand", mv("ANALYSIS", "implement", moved=["develop"]), None)
+eq("already there", mv("DEVELOP", "pr_review", [ENG]), None)
+eq("all merged", mv("DEVELOP", "merged", merged=[M7]), "HANDOVER")
+eq("TC PR open", mv("DEVELOP", "merged", merged=[M7], detail="TC PR 병합 대기"), None)
+eq("TC PRs not read yet", mv("DEVELOP", "merged", merged=[M7], tcs={}), None)
+eq("reopened after the merge", mv("ANALYSIS", "merged", merged=[M7]), None)
+eq("handed over once", mv("DEVELOP", "merged", merged=[M7], moved=["handover:7"]), None)
+eq("old merge", mv("DEVELOP", "merged", merged=[M7], later=8 * 86400), None)
+eq("handover and later", [mv(c, "merged", merged=[M7]) for c in ("HANDOVER", "OPEN")], [None, None])
+
+calls, live = [], {"col": "ANALYSIS", "fail": False}
+
+
+def fake_run(args):
+    calls.append(args[4])
+    if live["fail"]:
+        raise RuntimeError("no such transition")
+    live["col"] = "DEVELOP"
+
+
+def fake_refresh(what, why):
+    put("jira.json", {"issues": [dict(issue(K, live["col"]), summary="x", status=live["col"])]})
+    return {"ok": True}
+
+
+board.run, board.refresh = fake_run, fake_refresh
+fake_refresh("", "")
+prs([ENG])
+ap.sync_jira()
+eq("switched off: nothing sent", calls, [])
+ap.configure({"jira": True})
+live["fail"] = True
+ap.sync_jira()
+ap.sync_jira()
+eq("a failure waits before the retry", calls, ["Start Develop"])
+ap._move_retry.clear()
+live["fail"], calls[:] = False, []
+ap.sync_jira()
+ap.sync_jira()
+eq("sent once", (calls, ap.load()["moved"]), (["Start Develop"], {K: ["develop"]}))
+put("jira.json", {"issues": [dict(issue(K), summary="x", status="Analysis")]})
+ap.change(lambda d: d["moved"].clear())
+calls[:] = []
+ap.sync_jira()
+eq("the user was faster", calls, [])
 eq("told about the other issues", (K in ap.first_prompt("CBRD-9", "z"), K in ap.others(K)), (True, False))
 
 
