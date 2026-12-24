@@ -11,6 +11,8 @@ set -euo pipefail
 export HOME
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin${PATH:+:$PATH}"
 if [ -f "$HOME/.config/cj-secrets.env" ]; then set -a; . "$HOME/.config/cj-secrets.env"; set +a; fi
+# cubrid-jira reads these names (needed for the status moves, `cjboard auto jira on`)
+export CUBRID_JIRA_USER="${CUBRID_JIRA_USER:-${JIRA_USER:-}}" CUBRID_JIRA_PASSWORD="${CUBRID_JIRA_PASSWORD:-${JIRA_PASSWORD:-}}"
 REL="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 DATA_DIR="${CJBOARD_DATA_DIR:-${TOOLBOX_SHARE:-$HOME/.local/share/toolbox}/jira-board/data}"
 mkdir -p "$DATA_DIR"
