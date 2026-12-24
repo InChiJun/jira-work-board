@@ -27,7 +27,7 @@ BOARD_MARK = "[보드] "
 DENY = ["AskUserQuestion", "Bash(git push:*)"] \
     + ["Bash(gh pr %s:*)" % x for x in ("merge", "review", "ready", "edit", "comment", "create", "close")] \
     + ["Bash(cjboard %s:*)" % x for x in ("auto", "passwd", "agent start", "agent send", "agent stop", "agent finish")]
-ALLOW = ["Bash(cjboard %s:*)" % x for x in ("stage", "note", "issue", "prs", "refresh", "agent rules", "agent push", "agent pr",
+ALLOW = ["Bash(cjboard %s:*)" % x for x in ("stage", "note", "plan", "issue", "prs", "refresh", "agent rules", "agent push", "agent pr",
                                             "agent tc-push", "agent run-all")]
 
 

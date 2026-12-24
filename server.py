@@ -267,6 +267,7 @@ def get_board():
                            stage=st["stage"], stage_label=st["label"], stage_detail=st["detail"],
                            memo=m.get("memo", ""), meta_updated_at=m.get("updated_at"),
                            auto_log=m.get("auto_log") or [], autopilot=autopilot.view(i["key"], jobs),
+                           plan_at=read_json(plan_path(i["key"]), {}).get("at") or "",
                            sessions=[x for x in sessions if x.get("key") == i["key"]]))
     return {"fetched_at": cache.get("fetched_at"), "source_ok": ok, "error": err, "state_error": state_err,
             "columns": COLUMNS, "issues": issues, "autopilot": autopilot.summary()}
@@ -701,6 +702,7 @@ def save_meta(key, body):
 
 
 # ---------- automation: Claude session hooks, auto fields, notifications ----------
+PLAN_MAX = 40000
 TOKEN = ""  # CJBOARD_TOKEN; required by /api/hook and /api/issues/<KEY>/auto when set
 AUTO_LOG_KEEP = 30  # per kind, so frequent turn entries never push out milestones
 NOTI_KEEP = 300
@@ -981,6 +983,24 @@ def auto_update(key, server=None, note=None, host="", kind=None, activity=None, 
     if changed:
         bump()
     return changed
+
+
+# ---------- problem + implementation plan of an issue ----------
+def plan_path(key):
+    return os.path.join(DATA, "plans", key + ".json")
+
+
+def save_plan(key, b):
+    if not isinstance(b, dict):
+        raise ValueError("body must be a JSON object")
+    text, host = b.get("text"), s_(b, "host", 40)
+    if not isinstance(text, str) or not text.strip() or len(text) > PLAN_MAX:
+        raise ValueError("text must be 1-%d characters" % PLAN_MAX)
+    again = os.path.exists(plan_path(key))
+    atomic_write(plan_path(key), {"text": text.strip(), "at": now(), "host": host})
+    auto_update(key, note="문제점·구현 계획 " + ("수정" if again else "등록"), host=host)
+    bump()
+    return {"ok": True}
 
 
 def add_notification(item, dedupe_secs=0, same_text_secs=0):
@@ -1271,6 +1291,10 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, get_done())
         if p == "/api/events":
             return self.send_json(200, get_events())
+        m = re.match(r"^/api/issues/([^/]+)/plan$", p)
+        if m:
+            plan = read_json(plan_path(m.group(1)), None) if KEY_RE.match(m.group(1)) else None
+            return self.send_json(200, plan) if plan else self.send_json(404, {"error": "등록된 계획이 없습니다"})
         m = re.match(r"^/api/autopilot/([A-Z0-9-]+)/chat$", p)
         if p == "/api/autopilot":
             return self.send_json(200, dict(autopilot.summary(), login=self.owner()))
@@ -1368,13 +1392,13 @@ class H(BaseHTTPRequestHandler):
             if not token_ok(self):
                 return self.send_json(401, {"error": "bad token"})
             return self.write_call(handle_hook)
-        m = re.match(r"^/api/issues/([^/]+)/stage$", p)
+        m = re.match(r"^/api/issues/([^/]+)/(stage|plan)$", p)
         if m:
             if not token_ok(self):
                 return self.send_json(401, {"error": "bad token"})
             if not KEY_RE.match(m.group(1)):
                 return self.send_json(400, {"error": "invalid issue key"})
-            return self.write_call(lambda b: report_stage(m.group(1), b))
+            return self.write_call(lambda b: (save_plan if m.group(2) == "plan" else report_stage)(m.group(1), b))
         m = re.match(r"^/api/issues/([^/]+)/auto$", p)
         if m:
             if not token_ok(self):

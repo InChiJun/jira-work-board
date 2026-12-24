@@ -140,6 +140,7 @@ function buildCard(issue) {
   c.sess = el('div', { class: 'sess' });
   c.stage = el('div', { class: 'stage' });
   c.auto = el('div', { class: 'auto', hidden: true });
+  c.plan = el('button', { type: 'button', class: 'btn sm plan-btn', hidden: true, 'aria-haspopup': 'dialog', text: '문제점·구현 계획 보기', onclick: () => openPlan(c) });
   c.autolog = el('ul', { class: 'autolog', 'aria-label': '작업 로그' });
   c.logMore = el('button', { type: 'button', class: 'more', 'aria-expanded': 'false', onclick: () => { c.logOpen = !c.logOpen; paintLog(c); } });
   c.steps = STEPS.map(([val, label], idx) => {
@@ -172,7 +173,7 @@ function buildCard(issue) {
     c.summary,
     el('div', { class: 'row' }, el('label', { for: `srv-${issue.key}`, text: '서버' }), c.server, c.srvSrc),
     el('div', { class: 'row', role: 'group', 'aria-label': '진행상태' }, el('span', { class: 'lbl', text: '진행' }), el('div', { class: 'stepper' }, ...c.steps), c.progSrc),
-    c.sess, c.auto,
+    c.sess, c.auto, c.plan,
     el('div', { class: 'memo' }, el('div', { class: 'memo-head' }, el('span', { class: 'lbl', text: '메모' }), c.save), c.stage, c.memo, c.conf),
     c.autolog, c.logMore,
     c.chips);
@@ -256,6 +257,8 @@ function updateCard(c, issue) {
   c.stage.replaceChildren(el('b', { text: issue.stage_label || '' }), issue.stage_detail ? el('span', { text: issue.stage_detail }) : '');
   c.root.classList.toggle('your-turn', issue.stage === 'review_ready' || issue.stage === 'merge_ready');
   paintAuto(c);
+  c.plan.hidden = !issue.plan_at;
+  c.plan.title = issue.plan_at ? `${shortTime(issue.plan_at)} 등록` : '';
   syncMemo(c);
   requestAnimationFrame(() => fitTa(c.memo, 480));
   c.chips.replaceChildren();
@@ -781,6 +784,21 @@ function paintAuto(c) {
   c.auto.replaceChildren(el('b', { text: '자동' }), el('span', { text: j ? autoText(j) : '맡기지 않음' }),
     !j ? start('맡기기') : j.state === 'error' ? start('다시 시도') : j.id ? btn('대화', () => openChat(c.key)) : '');
 }
+async function openPlan(c) {
+  const d = $('plan'), key = c.key;
+  d.dataset.key = key;
+  $('plan-key').textContent = `${key} 문제점·구현 계획`; $('plan-at').textContent = c.issue.summary || '';
+  $('plan-chat').hidden = !(c.issue.autopilot && c.issue.autopilot.id);
+  $('plan-body').replaceChildren(el('p', { text: '불러오는 중…' }));
+  if (!d.open) d.showModal();
+  let kids;
+  try {
+    const r = await api(`/api/issues/${key}/plan`);
+    kids = window.mdNodes(r.text);
+    if (d.dataset.key === key) $('plan-at').textContent = `${shortTime(r.at)} ${hostServer(r.host)} · ${c.issue.summary || ''}`;
+  } catch (e) { kids = [el('p', { class: 'chat-err', text: '계획을 불러오지 못했습니다: ' + e.message })]; }
+  if (d.dataset.key === key) { $('plan-body').replaceChildren(...kids); $('plan-body').scrollTop = 0; }
+}
 function paintAutoSwitch() {
   const a = state.board && state.board.autopilot, b = $('btn-auto');
   if (!a) return;
@@ -881,6 +899,9 @@ function initAuto() {
     try { await autoPost('', { enabled: !a.enabled }); loadBoard(); } catch (e) { window.alert(e.message); }
   });
   $('chat-close').addEventListener('click', closeChat);
+  $('plan-close').addEventListener('click', () => $('plan').close());
+  $('plan').addEventListener('click', (e) => { if (e.target === $('plan')) $('plan').close(); }); // outside the box
+  $('plan-chat').addEventListener('click', () => { $('plan').close(); openChat($('plan').dataset.key); });
   $('chat-pause').addEventListener('click', async (e) => {
     const act = e.target.dataset.act;
     if (act === 'pause' && !window.confirm('하던 작업을 멈추고 일시정지할까요?')) return;

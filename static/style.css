@@ -276,3 +276,16 @@ main>section{display:flex;flex-direction:column;flex:1;min-height:0}
 .login{border:1px solid var(--line);border-radius:10px;padding:18px;width:min(360px,92vw)}.login form{display:flex;flex-direction:column;gap:8px}.login p{margin:0;font-size:12.5px}.login::backdrop{background:rgba(15,23,42,.4)}
 .chatting .toasts{right:auto;left:16px}
 @media (max-width:900px){.chatting .toasts{bottom:auto;top:calc(var(--topbar-h,56px) + 8px)}}
+
+/* ---------- problem + implementation plan ---------- */
+.plan-btn{align-self:flex-start;border-color:#a78bfa;color:#5b21b6}
+.plan{border:1px solid var(--line);border-radius:10px;padding:0;width:min(900px,94vw);max-height:88vh;color:var(--ink)}
+.plan[open]{display:flex;flex-direction:column}.plan::backdrop{background:rgba(15,23,42,.4)}
+.plan-body{overflow-y:auto;min-height:0;padding:6px 22px 22px;font-size:14px;line-height:1.65;overflow-wrap:anywhere}
+.plan-body h2,.plan-body h3{font-size:17px;margin:20px 0 6px;padding-bottom:4px;border-bottom:1px solid var(--line-2)}
+.plan-body h4,.plan-body h5,.plan-body h6{font-size:15px;margin:16px 0 4px}
+.plan-body p{margin:8px 0}.plan-body ul,.plan-body ol{margin:6px 0;padding-left:24px}.plan-body li{margin:3px 0}
+.plan-body code,.plan-body pre{font-family:var(--mono);font-size:12.5px;background:var(--surface-2);border-radius:4px}
+.plan-body code{padding:1px 4px}.plan-body pre{padding:9px 11px;overflow-x:auto;overflow-wrap:normal}
+.plan-body .tbl{overflow-x:auto;margin:8px 0}.plan-body table{border-collapse:collapse;font-size:13px}
+.plan-body th,.plan-body td{border:1px solid var(--line);padding:5px 9px;text-align:left;vertical-align:top}.plan-body th{background:var(--surface-2)}

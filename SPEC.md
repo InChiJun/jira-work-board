@@ -126,7 +126,9 @@ server that holds the session; `autopilot.md` is the rule text given to the sess
 - Assignment: not when the user already has a session on the issue (24 h); server with the fewest autopilot issues, then
   sessions. chijun1–4 share one machine, so the limits are global: `limit` issues before review (default 4)
   and 40 GB free disk. An issue waiting for the plan approval keeps its slot.
-- Approval (2026-12-24): after the analysis the session reports the problem and the plan and ends with a question; it implements
+- Plan: `cjboard plan KEY FILE` → `POST /api/issues/KEY/plan` (token) → `data/plans/KEY.json` `{text, at, host}`; the card shows a
+  button when there is one (`plan_at`) and the text is fetched (`GET`, public like the memo) and shown only after a click.
+- Approval (2026-12-24): after the analysis the session reports the problem and the plan (`cjboard plan`) and ends with a question; it implements
   only after the user's answer. Nudges during the analysis repeat this. `agent push` is refused while the user has written
   nothing in the session (record `approval`); whether the answer was a yes is left to the session.
 - Start: worktree `~/worktrees/KEY`, branch KEY from `upstream/develop`; an existing folder or branch is never touched

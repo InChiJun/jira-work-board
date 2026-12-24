@@ -113,6 +113,11 @@
   <input type="password" id="login-pw" autocomplete="current-password" aria-label="비밀번호" required>
   <p class="chat-err" id="login-err" role="alert"></p>
   <div class="chat-acts"><button class="btn" id="login-cancel" type="button">취소</button><button class="btn primary" type="submit">로그인</button></div></form></dialog>
+<dialog id="plan" class="plan" aria-labelledby="plan-key">
+  <header class="chat-head"><div><b id="plan-key"></b><span id="plan-at"></span></div>
+    <button class="btn sm" id="plan-chat" type="button">대화에서 답하기</button><button class="btn sm" id="plan-close" type="button" aria-label="계획 닫기">×</button></header>
+  <div class="plan-body" id="plan-body" tabindex="0"></div></dialog>
+<script src="/static/md.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

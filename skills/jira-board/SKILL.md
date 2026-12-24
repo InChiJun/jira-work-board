@@ -37,6 +37,7 @@ cjboard set CBRD-26000 --append-memo "PR #6123 올림, CI 대기"
 cjboard set CBRD-26000 --memo-file notes.md   # replace memo ('-' = stdin); --memo "" clears; --server none clears
 cjboard note CBRD-26000 "분석 완료: 원인은 X"  # 자동 기록 한 줄 (memo untouched)
 cjboard stage CBRD-26000 analysis --agents 2   # report the work stage (see below)
+cjboard plan CBRD-26000 plan.md                # problem + implementation plan (Markdown) behind a button on the card; no file = print it
 cjboard auto [on|off|limit N|jira on|off]                 # autopilot: Analysis issues are given to sessions on chijun1-4; status without argument
 cjboard auto start|pause|resume CBRD-26000     # one issue (only when the user asks)
 ```
