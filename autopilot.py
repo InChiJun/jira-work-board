@@ -29,6 +29,7 @@ MAX_TEXT = 8000
 LOGIN_SECS = 30 * 86400
 BEFORE_REVIEW = ("", "analysis", "implement", "pr_open", "tc_review", "tc_push", "run_ok")
 MARK = "[보드] "
+REREAD = "먼저 `cjboard agent rules`로 규칙을 다시 읽어라(바뀌었을 수 있다). "
 wake = threading.Event()
 _board_try = [0]
 _move_retry = {}  # (KEY, column) -> not before this time
@@ -64,9 +65,10 @@ def choose_host(jobs, slot_keys, sessions, up):
 
 
 def reviews_to_handle(pr):
-    """Time of the newest human review that asks for something, on the engine PR or its TC PRs."""
+    """Time of the newest review or comment of somebody else (people, greptile) on the engine PR or its TC PRs."""
     at = [r["at"] or "" for p in [pr] + stages.live_tcs(pr) for r in p.get("reviews") or []
-          if r["state"] == "CHANGES_REQUESTED" or r["comments"] or r["state"] == "COMMENTED"]
+          if r["state"] == "CHANGES_REQUESTED" or r["comments"] or r.get("body") or r["state"] == "COMMENTED"]
+    at += [p.get("said_at") or "" for p in [pr] + stages.live_tcs(pr)]
     return max(at, default="")
 
 
@@ -80,18 +82,26 @@ def directive(st, pr, job, idle_secs):
         tc = "/".join(sorted(t.get("commit_at") or "" for t in stages.live_tcs(pr)))
         rv = reviews_to_handle(pr)
         if rv > max([s[7:] for s in done if s.startswith("review:")] or [""]):
-            out.append(("review:" + rv, "PR에 새 리뷰가 달렸다. 엔진 PR과 TC PR의 리뷰를 모두 읽고 규칙의 '리뷰 대응'대로 처리해라."))
+            out.append(("review:" + rv, REREAD + "PR에 새 리뷰나 코멘트가 달렸다. `cjboard agent reviews KEY`로 엔진 PR과 TC PR을 모두 확인하고 규칙의 '리뷰 대응'대로 처리해라."))
         if todo == "judge_ci":
-            out.append(("ci:%s:%s" % (head, pr.get("gha_latest_at")), "run all이 끝났고 실패가 있다. 규칙의 'CI 확인'대로 판정하고 다음 단계로 진행해라."))
+            out.append(("ci:%s:%s" % (head, pr.get("gha_latest_at")), REREAD + "run all이 끝났고 실패가 있다. 규칙의 'CI 확인'대로 판정하고 다음 단계로 진행해라."))
         if st["ci"] == "ok" and stage == "run_ok":
             out.append(("tc:%s:%s" % (head, tc), "run all이 통과했다. TC 검증 결과(tc_ok 또는 tc_none)가 아직 보고되지 않았으니 확인하고 보고해라."))
         if todo == "run_all" and stage == "review_done":
-            out.append(("run:%s:%s" % (head, tc), "리뷰는 끝났지만 마지막 커밋으로 run all을 돌리지 않았다. run-all을 실행해라."))
+            out.append(("run:done:%s:%s" % (head, tc), "리뷰는 끝났지만 마지막 커밋으로 run all을 돌리지 않았다. run-all을 실행해라."))
+        if todo == "run_all" and stage == "pr_review" and idle_secs >= STALL_SECS:
+            out.append(("run:%s:%s" % (head, tc), "마지막 커밋으로 run all을 돌리지 않았다. 리뷰 대응이 끝났으면 run-all을 실행해라."))
+        if todo == "fix_ci" and stage not in BEFORE_REVIEW and idle_secs >= STALL_SECS:
+            out.append(("fix:" + head, REREAD + "이 PR 때문에 난 CI 실패가 아직 남아 있다. 규칙의 'CI 확인'대로 고쳐서 push하고 run-all을 실행해라."))
         if todo == "force_draft":
             out.append(("force:" + head, "리뷰가 모두 끝났고 남은 CI 실패는 PR과 무관하다. 강제 merge 요청 초안을 써라."))
     for sig, text in out:
         if sig not in done:
             return sig, text
+    if stage not in BEFORE_REVIEW and idle_secs >= STALL_SECS:  # woken for this before, and it is still not done
+        for sig, _ in out:
+            if not sig.startswith("review:"):
+                return "stuck:" + sig, ""  # tell the user instead
     if stage in BEFORE_REVIEW and st["ci"] != "running" and idle_secs >= STALL_SECS:
         n = sum(1 for s in done if s.startswith("stall:%s:" % stage))
         if n < MAX_NUDGES and not pr and stage in ("", "analysis"):
@@ -290,10 +300,10 @@ def drive(key, job, live, st, pr):
         if load()["jobs"][key]["state"] != "running":  # paused while the servers were being asked
             return
         mid = d[0] if not d[0].startswith("stall:") else "%s#%d" % (d[0], job.get("round", 0))
-        if not send(job, [{"id": mid, "text": MARK + d[1]}]):
+        if not send(job, [{"id": mid, "text": MARK + d[1].replace("KEY", key)}]):
             return
     else:
-        alert(key, "자동 진행 멈춤", "세션이 두 번 깨워도 진행하지 않습니다. 대화를 확인해 주세요")
+        alert(key, "자동 진행 멈춤", "세션을 깨워도 진행하지 않습니다. 대화를 확인해 주세요")
     job_set(key, sent=((job.get("sent") or []) + [d[0]])[-60:], idle_since=None if d[1] else job["idle_since"])
 
 

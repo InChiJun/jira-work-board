@@ -489,6 +489,8 @@ def cmd_agent(a):
     except agent.AgentError as e:
         raise Fail(str(e))
     print(note)
+    if a.op in ("reviews", "seen"):  # nothing changed on GitHub
+        return 0
     try:
         call(a, "POST", "/api/issues/%s/auto" % a.key, {"note": note, "refresh": True,
                                                        "host": socket.gethostname().split(".")[0]}, timeout=5)
@@ -751,11 +753,12 @@ def main(argv=None):
     s.set_defaults(fn=cmd_auto)
     s = sub.add_parser("passwd", parents=[common], help="set the password of the web chat")
     s.set_defaults(fn=cmd_passwd)
-    s = sub.add_parser("agent", parents=[common], help="autopilot session: rules; push|pr|tc-push|run-all KEY")
-    s.add_argument("op", choices=["rules", "push", "pr", "tc-push", "run-all", "list", "start", "send", "stop", "finish", "read"])
+    s = sub.add_parser("agent", parents=[common], help="autopilot session: rules; push|pr|tc-push|run-all|reviews|reply|seen|ci-comment KEY")
+    s.add_argument("op", choices=["rules", "push", "pr", "tc-push", "run-all", "reviews", "reply", "seen", "ci-comment", "list", "start", "send", "stop", "finish", "read"])
     s.add_argument("key", nargs="?")
     s.add_argument("--title")
     s.add_argument("--body-file")
+    s.add_argument("--to", metavar="ID", help="reply, seen: the item id printed by `agent reviews`")
     s.set_defaults(fn=cmd_agent)
     s = sub.add_parser("hook", parents=[common], help="Claude Code hook entry point (stdin = hook JSON); silent")
     s.set_defaults(fn=cmd_hook)

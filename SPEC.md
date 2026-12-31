@@ -141,6 +141,11 @@ server that holds the session; `autopilot.md` is the rule text given to the sess
   question is open. No progress for 15 min before review: two nudges, then an alert to the user.
 - Outward actions of the session: `cjboard agent push|pr|tc-push|run-all KEY` (fork branch without force, draft PR without
   reviewers, `tc/pr-N`, `/run all`). No merge, approval, reviewer, other comment or JIRA change.
+- After the PR (2026-12-31): the session is also woken by inline comments of a review bot (greptile) and by plain PR comments of people
+  (`said_at`), on the engine PR and its TC PRs. `cjboard agent reviews KEY` lists what I have not answered; `agent reply KEY --to ID` answers one
+  item (3 answers per thread, then the user is asked; `agent seen` takes an item off the list without an answer; only the person answered may be mentioned, no `/command` line); `agent ci-comment KEY` states once
+  per run why the failures are not caused by the PR. What the user must decide ends the turn with a question = red card. `run_bad` of a
+  running autopilot issue is logged without an alert, because the session fixes it.
 - JIRA status (`cjboard auto jira on|off`, off by default; independent of the assignment switch): the board moves any issue of
   the board, autopilot or not, Confirmed/Analysis → Develop when the stage is `implement` or an engine PR is open, and
   Develop → Handover when the engine PR (within 7 days) and its changed TC PRs are merged. JIRA is re-read right before.

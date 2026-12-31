@@ -45,7 +45,7 @@ eq("waiting for reviewers", sig({"stage": "pr_review", "ci": "ok"}, PR, idle=999
 eq("plain approval", sig({"stage": "pr_review", "ci": "ok"}, dict(PR, reviews=[rev("APPROVED", "T2")])), None)
 eq("review comments", sig({"stage": "pr_review", "ci": "ok"}, dict(PR, reviews=[rev("APPROVED", "T2"), rev("COMMENTED", "T3", 2)])), "review:T3")
 eq("force draft", sig({"stage": "review_done", "ci": "fail", "todo": "force_draft"}, PR), "force:abcdef012345")
-eq("run all after review", sig({"stage": "review_done", "ci": "none", "todo": "run_all"}, PR), "run:abcdef012345:")
+eq("run all after review", sig({"stage": "review_done", "ci": "none", "todo": "run_all"}, PR), "run:done:abcdef012345:")
 eq("short pause is no stall", sig({"stage": "implement"}, idle=60), None)
 eq("stall", sig({"stage": "implement"}, idle=1000), "stall:implement:0")
 eq("second nudge", sig({"stage": "implement"}, sent=["stall:implement:0"], idle=1000), "stall:implement:1")
@@ -272,6 +272,80 @@ try:
     eq("push before the approval", "allowed", "refused")
 except agent.AgentError as e:
     eq("push before the approval", "approved" in str(e), True)
+
+# ---------- reviews and comments ----------
+def by(login, typ="User", **k):
+    return dict({"author": {"login": login, "__typename": typ}, "createdAt": "2026-12-31T01:00:00Z", "submittedAt": "2026-12-31T01:00:00Z",
+                 "state": "COMMENTED", "url": "u", "body": "", "comments": {"totalCount": 0}}, **k)
+
+
+def said_at(comments=(), reviews=()):
+    return board.review_facts({"comments": {"nodes": list(comments)}, "reviews": {"nodes": list(reviews)}})["said_at"]
+
+
+eq("greptile inline", said_at(reviews=[by("greptile-apps", "Bot", comments={"totalCount": 1})]), "2026-12-31T01:00:00Z")
+eq("greptile is no reviewer", board.review_facts({"reviews": {"nodes": [by("greptile-apps", "Bot", comments={"totalCount": 1})]}})["reviews"], [])
+eq("person's comment", said_at([by("kim", body="여기는?")]), "2026-12-31T01:00:00Z")
+eq("not: bot summary, my words, commands", said_at([by("greptile-apps", "Bot", body="safe"), by(board.GH_ME, body="x"), by("kim", body="/run all")]), None)
+P = dict(ENG, said_at="2026-12-31T01:00:00Z", gha_latest_at="t", tcs=[])
+RV = {"stage": "pr_review", "ci": "ok", "todo": ""}
+eq("bot review wakes", sig(RV, P), "review:2026-12-31T01:00:00Z")
+eq("once", sig(RV, P, ["review:2026-12-31T01:00:00Z"]), None)
+eq("comment on the TC PR wakes", sig(RV, dict(ENG, tcs=[{"changed": 1, "state": "OPEN", "said_at": "2026-12-31T02:00:00Z"}])), "review:2026-12-31T02:00:00Z")
+eq("run all after review fixes", [sig(dict(RV, ci="none", todo="run_all"), ENG, idle=i) for i in (60, 1000)], [None, "run:h1:"])
+eq("CI fix left undone", [sig(dict(RV, ci="fail", todo="fix_ci"), ENG, idle=i) for i in (60, 1000)], [None, "fix:h1"])
+eq("still undone: the user is told, once", [sig(dict(RV, ci="fail", todo="fix_ci"), ENG, s, 1000) for s in (["fix:h1"], ["fix:h1", "stuck:fix:h1"])], ["stuck:fix:h1"] * 2)
+eq("run again after the reviews", sig({"stage": "review_done", "ci": "none", "todo": "run_all"}, ENG, ["run:h1:"]), "run:done:h1:")
+eq("approval with words wakes", sig(RV, dict(ENG, reviews=[dict(rev("APPROVED", "2026-12-31T03:00:00Z", 0), body=True)])), "review:2026-12-31T03:00:00Z")
+
+
+def thread(*cs, **k):
+    return dict({"isResolved": False, "isOutdated": False, "path": "a.c", "line": 3,
+                 "comments": {"nodes": [dict(c, databaseId=i + 1) for i, c in enumerate(cs)]}}, **k)
+
+
+me, bot, kim = by("InChiJun", body="고쳤습니다"), by("greptile-apps", "Bot", body="P1"), by("kim", body="왜죠?")
+T1 = {"headRefOid": "h" * 40, "reviewThreads": {"nodes": [thread(bot), thread(bot, me), thread(kim, me, kim), thread(kim, isResolved=True)]},
+      "reviews": {"nodes": [by("kim", body="", databaseId=5), by("kim", body="전체 의견", databaseId=6)]},
+      "comments": {"nodes": [by("greptile-apps", "Bot", body="summary", databaseId=7), dict(me, databaseId=8), by("kim", body="/run all", databaseId=9)]},
+      "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [{"context": "gha-ci: test_shell", "state": "FAILURE", "createdAt": "t"}, {}]}}}}]}}
+eq("open items", [(i["kind"], i["by"], i["mine"]) for i in agent.open_items("CUBRID/cubrid", 7, T1, {})],
+   [("thread", "greptile-apps", 0), ("thread", "kim", 1), ("review", "kim", 0)])
+eq("answered by hand", len(agent.open_items("CUBRID/cubrid", 7, dict(T1, comments={"nodes": [by("InChiJun", body="@Kim 네", createdAt="2027", databaseId=1)]}), {})), 2)
+eq("another person's name", len(agent.open_items("CUBRID/cubrid", 7, dict(T1, comments={"nodes": [by("InChiJun", body="@kimlee 네", createdAt="2027", databaseId=1)]}), {})), 3)
+eq("my answer to one item does not hide the other", len(agent.open_items("CUBRID/cubrid", 7, dict(T1, comments={"nodes": [by("InChiJun", body="@kim 네", createdAt="2027", databaseId=1)]}), {"posted": [1]})), 3)
+eq("answered review body", len(agent.open_items("CUBRID/cubrid", 7, T1, {"answered": ["cubrid:review:6@6"]})), 2)
+
+store, posts = {"sid": SID, "tree": "/t"}, []
+agent.record = lambda k, obj=None: store if obj is None else (store.clear(), store.update(obj)) and store
+agent.Lock = lambda k: open(os.devnull)
+agent.my_talks, agent.talk = lambda k: [("CUBRID/cubrid", 7, T1)], lambda r, n: T1
+agent.my_pr = lambda k: {"number": 7, "url": "u"}
+agent.sh = lambda args, **kw: posts.append((args[4], args[6])) or '{"html_url": "U", "id": 99}'
+
+
+def act(fn, text, to=None):
+    p = os.path.join(tmp, "b.md")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(text)
+    try:
+        return fn(type("A", (), {"key": K, "to": to, "body_file": p}))
+    except agent.AgentError as e:
+        return "refused: " + str(e)[:14]
+
+
+eq("reply in the thread", (act(agent.act_reply, "고쳤습니다", "cubrid:thread:1"), posts.pop()), ("리뷰 답글 (greptile-apps) U", ("repos/CUBRID/cubrid/pulls/7/comments/1/replies", "body=고쳤습니다")))
+eq("answer to a review body", (act(agent.act_reply, "네", "cubrid:review:6"), posts.pop()), ("리뷰 답글 (kim) U", ("repos/CUBRID/cubrid/issues/7/comments", "body=@kim 네")))
+eq("not twice, record kept", (act(agent.act_reply, "네", "cubrid:review:6")[:8], store["sid"], store["answered"][-1], store["posted"]), ("refused:", SID, "cubrid:review:6@6", [99, 99]))
+store["answered"] = []
+eq("other people and commands", [act(agent.act_reply, t, "cubrid:thread:1")[:8] for t in ("@lee 봐주세요", "네\n/run all", "")], ["refused:"] * 3)
+eq("code is no mention", act(agent.act_reply, "`@x`와 a@b.c", "cubrid:thread:1")[:5], "리뷰 답글")
+eq("seen", (act(agent.act_seen, "", "cubrid:review:6")[:5], act(agent.act_seen, "", "cubrid:review:6")[:8]), ("답글 필요", "refused:"))
+store["answered"] = []
+posts[:] = []
+eq("CI comment once per run", (act(agent.act_ci_comment, "무관")[:8], act(agent.act_ci_comment, "무관")[:8], len(posts), store["sid"]), ("CI 판정 코멘", "refused:", 1, SID))
+T1["reviewThreads"]["nodes"] = [thread(bot, me, bot, me, bot, me, bot)]
+eq("no endless talk with a bot", act(agent.act_reply, "네", "cubrid:thread:1")[:8], "refused:")
 shutil.rmtree(tmp)
 print("test_autopilot: %s" % ("%d failed" % len(bad) if bad else "ok"))
 raise SystemExit(1 if bad else 0)

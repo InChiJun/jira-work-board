@@ -30,7 +30,11 @@ DENY = ["AskUserQuestion", "Bash(git push:*)"] \
     + ["Bash(gh pr %s:*)" % x for x in ("merge", "review", "ready", "edit", "comment", "create", "close")] \
     + ["Bash(cjboard %s:*)" % x for x in ("auto", "passwd", "agent start", "agent send", "agent stop", "agent finish")]
 ALLOW = ["Bash(cjboard %s:*)" % x for x in ("stage", "note", "plan", "issue", "prs", "refresh", "agent rules", "agent push", "agent pr",
-                                            "agent tc-push", "agent run-all")]
+                                            "agent tc-push", "agent run-all", "agent reviews", "agent reply", "agent seen", "agent ci-comment")]
+# Saved by claude and used again on every resume. Giving them on a resume would open a copy under a new id.
+MODE = ["--permission-mode", "auto", "--allowedTools"] + ALLOW + ["--disallowedTools"] + DENY
+ME = "InChiJun"
+MAX_REPLIES = 3  # per thread: two agents must not talk to each other forever (people post agent-written reviews too)
 
 
 class AgentError(Exception):
@@ -148,8 +152,7 @@ def op_start(b):
         x = next((x for x in agents() if x.get("cwd") == tree and x.get("kind") == "background"), None)
         if x:  # started before, but the answer was lost
             return record(key, {"tree": tree, "sid": x["sessionId"], "id": x["id"], "approval": True})
-        out = sh(["claude", "--bg", "-n", key + " 자동", "--permission-mode", "auto", "--allowedTools"] + ALLOW
-                 + ["--disallowedTools"] + DENY + ["--", b["text"]], cwd=tree, timeout=120)
+        out = sh(["claude", "--bg", "-n", key + " 자동", *MODE, "--", b["text"]], cwd=tree, timeout=120)
         m = re.search(r"backgrounded \S+ ([0-9a-f]+)", out)
         x = next((x for x in agents() if m and x.get("id") == m.group(1)), None)
         if not x:
@@ -275,8 +278,8 @@ def git(cwd, *a, **kw):
     return sh(["git", "-C", cwd] + list(a), **kw).strip()
 
 
-def my_pr(key):
-    prs = json.loads(sh(["gh", "pr", "list", "-R", REPO, "--author", "@me", "--head", key, "--state", "open",
+def my_pr(key, state="open"):
+    prs = json.loads(sh(["gh", "pr", "list", "-R", REPO, "--author", "@me", "--head", key, "--state", state,
                          "--json", "number,url,isDraft"]))
     return prs[0] if prs else None
 
@@ -321,9 +324,9 @@ def act_pr(a):
 
 def act_tc_push(a):
     own_tree(a.key)
-    pr = my_pr(a.key)
+    pr = my_pr(a.key) or my_pr(a.key, "merged")  # the TC PR may still be in review after the engine merge
     if not pr:
-        raise AgentError("no open engine PR for " + a.key)
+        raise AgentError("no engine PR for " + a.key)
     top = git(os.getcwd(), "rev-parse", "--show-toplevel")
     m = TC_RE.search(git(top, "remote", "get-url", "--push", "origin"))
     if not m:
@@ -349,5 +352,169 @@ def act_run_all(a):
     return "CI 실행 (/run all) " + pr["url"]
 
 
+TALK_Q = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){state headRefOid
+comments(last:100){nodes{databaseId author{login __typename} createdAt url body}}
+reviews(last:60){nodes{databaseId author{login __typename} state submittedAt url body}}
+reviewThreads(last:100){nodes{isResolved isOutdated path line comments(first:60){nodes{databaseId author{login __typename} createdAt url body}}}}
+commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{... on StatusContext{context state createdAt}}}}}}}}}}"""
+
+
+def talk(repo, number):
+    owner, name = repo.split("/")
+    d = json.loads(sh(["gh", "api", "graphql", "-f", "query=" + TALK_Q, "-F", "o=" + owner, "-F", "r=" + name, "-F", "n=%d" % number]))
+    return d["data"]["repository"]["pullRequest"]
+
+
+def my_talks(key):
+    """[(repo, number, talk)] of the engine PR (open, or merged last) and its TC PRs that carry a change"""
+    prs = json.loads(sh(["gh", "pr", "list", "-R", REPO, "--author", "@me", "--head", key, "--state", "all", "--json", "number,state"]))
+    prs = [p for p in prs if p["state"] == "OPEN"] or [p for p in prs if p["state"] == "MERGED"][:1]
+    if not prs:
+        raise AgentError("no engine PR for " + key)
+    n, found = prs[0]["number"], [(REPO, prs[0]["number"])]
+    for repo in ("CUBRID/cubrid-testcases", "CUBRID/cubrid-testcases-private-ex"):
+        for t in json.loads(sh(["gh", "pr", "list", "-R", repo, "--head", "tc/pr-%d" % n, "--state", "all", "--json", "number,state,changedFiles"])):
+            if t["changedFiles"] and t["state"] != "CLOSED":
+                found.append((repo, t["number"]))
+    return [(repo, num, talk(repo, num)) for repo, num in found]
+
+
+def who(x):
+    return (x.get("author") or {}).get("login") or "ghost"
+
+
+def is_bot(x):
+    return (x.get("author") or {}).get("__typename") == "Bot"
+
+
+def open_items(repo, number, t, rec):
+    """What others said on a PR and I have not answered: [{id, mark, kind, by, at, where, url, texts, mine}].
+    rec: `answered` = marks answered or seen, `posted` = ids of the comments posted by act_reply."""
+    answered, posted = rec.get("answered") or [], rec.get("posted") or []
+    name, out = repo.split("/")[1], []
+
+    def add(kind, first, x, where, texts, mine=0):
+        i = "%s:%s:%d" % (name, kind, first)
+        out.append({"id": i, "mark": "%s@%d" % (i, x["databaseId"]), "kind": kind, "repo": repo, "number": number, "by": who(x),
+                    "at": x.get("createdAt") or x.get("submittedAt") or "", "where": where, "url": x.get("url") or "",
+                    "texts": texts, "mine": mine})
+    for th in t["reviewThreads"]["nodes"]:
+        cs = th["comments"]["nodes"]
+        if cs and not th["isResolved"] and who(cs[-1]) != ME:
+            add("thread", cs[0]["databaseId"], cs[-1], "%s:%s%s" % (th["path"], th["line"] or "?", " (지난 코드)" if th["isOutdated"] else ""),
+                ["%s: %s" % (who(c), c["body"]) for c in cs], sum(1 for c in cs if who(c) == ME))
+
+    def later(x):  # what the user wrote by hand on the PR after that
+        return [c["body"] for c in t["comments"]["nodes"] if who(c) == ME and c["databaseId"] not in posted
+                and c["createdAt"] > (x.get("createdAt") or x.get("submittedAt") or "") and not c["body"].strip().startswith("/")]
+    for kind, nodes in (("review", t["reviews"]["nodes"]), ("comment", t["comments"]["nodes"])):
+        for x in nodes:
+            body = (x.get("body") or "").strip()
+            if body and who(x) != ME and not is_bot(x) and not body.startswith("/"):
+                after = later(x)
+                if any(re.search(r"@%s(?![\w-])" % re.escape(who(x)), b, re.I) for b in after):
+                    continue  # answered by hand
+                add(kind, x["databaseId"], x, x.get("state") or "PR 코멘트",
+                    [body] + ["(사용자가 그 뒤에 직접 쓴 코멘트. 이미 답한 것인지 확인) " + b for b in after])
+    return [i for i in out if i["mark"] not in answered]
+
+
+def act_reviews(a):
+    own_tree(a.key)
+    rec = record(a.key)
+    items = [i for repo, n, t in my_talks(a.key) for i in open_items(repo, n, t, rec)]
+    if not items:
+        return "답하지 않은 리뷰나 코멘트가 없습니다"
+    return "\n\n".join("### %s\n%s #%d · %s · %s · %s\n%s\n\n%s" % (
+        i["id"], i["repo"], i["number"], i["by"], i["where"], i["at"], i["url"], "\n---\n".join(i["texts"])) for i in items)
+
+
+def read_body(a, allowed=()):
+    """Text to post. No ChatOps command, and nobody is called but the person being answered."""
+    try:
+        with open(a.body_file or "", encoding="utf-8") as f:
+            body = f.read().strip()
+    except OSError:
+        body = ""
+    if not body or len(body) > 20000:
+        raise AgentError("--body-file with 1-20000 characters required")
+    if re.search(r"^\s*/\w", body, re.M):
+        raise AgentError("a line must not start with a /command")
+    plain = re.sub(r"```.*?```|`[^`\n]*`", "", body, flags=re.S)
+    extra = {m.lower() for m in re.findall(r"(?<![\w@/.])@([A-Za-z0-9][\w-]*)", plain)} - {x.lower() for x in allowed}
+    if extra:
+        raise AgentError("do not mention: " + ", ".join(sorted(extra)) + " (put code such as @x in backticks)")
+    return body
+
+
+def find_item(a):
+    rec = record(a.key)
+    item = next((i for repo, n, t in my_talks(a.key) for i in open_items(repo, n, t, rec) if i["id"] == a.to), None)
+    if not item:
+        raise AgentError("not an open item (see `cjboard agent reviews %s`): %s" % (a.key, a.to))
+    return item
+
+
+def answered(key, item, posted=()):
+    rec = record(key)
+    record(key, dict(rec, answered=((rec.get("answered") or []) + [item["mark"]])[-300:],
+                     posted=((rec.get("posted") or []) + list(posted))[-300:]))
+
+
+def act_seen(a):
+    """Take an item that needs no answer (thanks, LGTM) off the list; a new comment in the thread brings it back."""
+    own_tree(a.key)
+    with Lock(a.key + ".reply"):
+        answered(a.key, find_item(a))
+    return "답글 필요 없음으로 표시: " + a.to
+
+
+def act_reply(a):
+    """Answer one item of `agent reviews`: in its thread, or as a PR comment for a review body or a plain comment."""
+    own_tree(a.key)
+    with Lock(a.key + ".reply"):
+        item = find_item(a)
+        if item["mine"] >= MAX_REPLIES:
+            raise AgentError("already answered %d times in this thread: ask the user" % item["mine"])
+        body = read_body(a, [item["by"]])
+        if item["kind"] == "thread":
+            path = "repos/%s/pulls/%d/comments/%s/replies" % (item["repo"], item["number"], item["id"].rsplit(":", 1)[1])
+        else:
+            path = "repos/%s/issues/%d/comments" % (item["repo"], item["number"])
+            if "@" + item["by"].lower() not in body.lower():
+                body = "@%s %s" % (item["by"], body)
+        r = json.loads(sh(["gh", "api", "-X", "POST", path, "-f", "body=" + body]))
+        answered(a.key, item, [r["id"]])
+    return "리뷰 답글 (%s) %s" % (item["by"], r["html_url"])
+
+
+def act_ci_comment(a):
+    """Say on the engine PR why the failures of the last run are not caused by it. Once per run."""
+    own_tree(a.key)
+    pr = my_pr(a.key)
+    if not pr:
+        raise AgentError("no open engine PR for " + a.key)
+    body = read_body(a)
+    with Lock(a.key + ".reply"):
+        t = talk(REPO, pr["number"])
+        commit = t["commits"]["nodes"][0]["commit"]
+        gha = [x for x in ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
+               if (x.get("context") or "").startswith("gha-ci")]
+        states = {x["state"] for x in gha}
+        if states & {"PENDING", "EXPECTED"} or not states & {"FAILURE", "ERROR"}:
+            raise AgentError("the last run is unfinished or has no failure")
+        at = max(x["createdAt"] for x in gha)
+        if any((c.get("body") or "").strip().startswith("/run") and c["createdAt"] > at for c in t["comments"]["nodes"]):
+            raise AgentError("a newer /run has not reported yet")
+        run = "%s:%s" % (t["headRefOid"][:12], at)
+        if record(a.key).get("ci_said") == run:
+            raise AgentError("already said for this run")
+        url = json.loads(sh(["gh", "api", "-X", "POST", "repos/%s/issues/%d/comments" % (REPO, pr["number"]), "-f", "body=" + body]))
+        rec = record(a.key)
+        record(a.key, dict(rec, ci_said=run, posted=((rec.get("posted") or []) + [url["id"]])[-300:]))
+    return "CI 판정 코멘트 " + url["html_url"]
+
+
 OPS = {"list": op_list, "start": op_start, "send": op_send, "stop": op_stop, "finish": op_finish, "read": op_read}
-ACTS = {"push": act_push, "pr": act_pr, "tc-push": act_tc_push, "run-all": act_run_all}
+ACTS = {"push": act_push, "pr": act_pr, "tc-push": act_tc_push, "run-all": act_run_all,
+        "reviews": act_reviews, "reply": act_reply, "seen": act_seen, "ci-comment": act_ci_comment}

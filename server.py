@@ -66,10 +66,10 @@ reviewRequests(first:20){nodes{requestedReviewer{... on User{login} ... on Team{
 commits(last:1){nodes{commit{statusCheckRollup{state}}}}"""
 GQL = "query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{... on PullRequest{" + PR_FIELDS + "}}}}"
 # my open PRs also carry comments (/run commands) and gha-ci statuses, to derive the "CI 테스트중" stage
-MINE_EXTRA = """comments(last:40){nodes{author{login} createdAt body}}
+MINE_EXTRA = """comments(last:40){nodes{author{login __typename} createdAt body}}
 headRefOid history:commits(last:30){nodes{commit{committedDate parents{totalCount}}}}
-reviews(last:60){nodes{author{login __typename} state submittedAt comments{totalCount}}}
-latestReviews(first:50){nodes{author{login __typename} state submittedAt comments{totalCount}}}
+reviews(last:60){nodes{author{login __typename} state submittedAt bodyText comments{totalCount}}}
+latestReviews(first:50){nodes{author{login __typename} state submittedAt bodyText comments{totalCount}}}
 head:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:80){nodes{... on StatusContext{context state createdAt}}}}}}}"""
 GQL_MINE = ("query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{... on PullRequest{"
             + PR_FIELDS + " " + MINE_EXTRA + "}}}}")
@@ -81,8 +81,9 @@ TC_Q = """r%d:repository(owner:"CUBRID",name:"%s"){%s}"""
 TC_PR = """p%d:pullRequests(headRefName:"tc/pr-%d",first:1,orderBy:{field:CREATED_AT,direction:DESC}){nodes{
 number title url state isDraft changedFiles repository{nameWithOwner} author{login}
 reviewRequests(first:20){nodes{requestedReviewer{... on User{login} ... on Team{name}}}}
-reviews(last:60){nodes{author{login __typename} state submittedAt comments{totalCount}}}
-latestReviews(first:50){nodes{author{login __typename} state submittedAt comments{totalCount}}}
+reviews(last:60){nodes{author{login __typename} state submittedAt bodyText comments{totalCount}}}
+latestReviews(first:50){nodes{author{login __typename} state submittedAt bodyText comments{totalCount}}}
+comments(last:20){nodes{author{login __typename} createdAt body}}
 history:commits(last:30){nodes{commit{committedDate parents{totalCount}}}}
 commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}"""
 MINE_REFRESH = 600  # my open PRs drive the stage on the cards, so they are re-read more often than the rest
@@ -280,19 +281,26 @@ def fetch_pr_list(q, gql=GQL):
 
 
 def review_facts(n):
-    """Human reviews except mine, and when code (not a merge of develop) was last committed."""
-    revs = {}
+    """Human reviews except mine, when somebody last said something outside of them (inline comments of a review bot,
+    plain comments of people), and when code (not a merge of develop) was last committed."""
+    revs, said = {}, []
+    for c in (n.get("comments") or {}).get("nodes") or []:
+        who = (c or {}).get("author") or {}
+        if who.get("__typename") == "User" and who["login"] != GH_ME and not (c.get("body") or "").strip().startswith("/"):
+            said.append(c.get("createdAt") or "")
     for f in ("latestReviews", "reviews"):  # reviews is cut at 60; latestReviews still has every reviewer
         for r in (n.get(f) or {}).get("nodes") or []:
             who = (r or {}).get("author") or {}
             if who.get("__typename") == "User" and who["login"] != GH_ME:
                 revs[(who["login"], r.get("submittedAt"))] = {
                     "by": who["login"], "state": r.get("state"), "at": r.get("submittedAt"),
-                    "comments": (r.get("comments") or {}).get("totalCount") or 0}
+                    "comments": (r.get("comments") or {}).get("totalCount") or 0, "body": bool((r.get("bodyText") or "").strip())}
+            elif who.get("__typename") == "Bot" and (r.get("comments") or {}).get("totalCount"):
+                said.append(r.get("submittedAt") or "")
     code = [c["commit"]["committedDate"] for c in (n.get("history") or {}).get("nodes") or []
             if c["commit"]["parents"]["totalCount"] < 2]
     return {"reviews": [revs[k] for k in sorted(revs, key=lambda k: (k[1] or "", k[0]))],
-            "commit_at": max(code, default=None)}
+            "said_at": max(said, default=None), "commit_at": max(code, default=None)}
 
 
 def set_code_at(prs, old_prs, last_check):
@@ -407,7 +415,7 @@ def parse_prs(nodes):
             "jira_key": m.group(0) if m else None,
             "state": n.get("state"), "merged_at": n.get("mergedAt"),
         })
-        if "comments" in n:  # GQL_MINE
+        if "headRefOid" in n:  # GQL_MINE
             runs = [c.get("createdAt") or "" for c in (n.get("comments") or {}).get("nodes") or []
                     if c and (c.get("body") or "").strip().startswith("/run")]  # whoever asked
             hc = (n.get("head") or {}).get("nodes") or []
@@ -837,7 +845,8 @@ def report_stage(key, b):
             "run_bad": "run all 결과 확인: PR로 인한 오류 있음", "force_draft": "강제 merge 요청 초안 완성"}.get(name, "")
     if text or note:
         auto_update(key, note=": ".join(x for x in (text, note) if x), host=host)
-    if name == "run_bad" and not (prev.get("result") == "bad" and prev.get("head") == head):
+    job = autopilot.load()["jobs"].get(key) or {}  # an autopilot session fixes it by itself
+    if name == "run_bad" and job.get("state") != "running" and not (prev.get("result") == "bad" and prev.get("head") == head):
         add_notification({"session_id": "", "host": host, "server": server_for_host(host), "title": "", "key": key,
                           "kind": "alert", "head": "PR 때문에 CI 오류", "text": note})
     check_stages()

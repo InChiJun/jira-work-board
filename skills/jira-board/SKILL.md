@@ -60,13 +60,13 @@ set server/progress yourself. Report only what the board cannot see:
 | `/run all` finished, a failure is caused by the PR | `cjboard stage KEY run_bad "<TC and cause>"` (alerts the user) |
 | Force-merge request draft written | `cjboard stage KEY force_draft` |
 
-- Analysis, implementation and TC review each use two agents: one does the work, the other checks it independently.
+- Analysis, implementation and TC review each use at least two agents: one does the work, the other checks it independently.
   `--agents` is the number really used; leave it out when it was not two.
 - Report `tc_ok`, `run_ok` and `force_draft` only after checking (skills `cubrid-ci-triage`, `cubrid-force-merge-request`).
   The board drops them when newer commits arrive, so check and report again. `run_ok` is refused while CI is unfinished.
 - Create PRs as draft without reviewers. This table gives no permission by itself: pushing, creating a PR, `/run`, comments,
   reviewers and leaving draft still need the user's go-ahead as before. Exception: a session started by the autopilot
-  (its first message starts with `[보드]`) follows `cjboard agent rules`: it asks for approval of the plan after the analysis, then does these on its own.
+  (its first message starts with `[보드]`) follows `cjboard agent rules`: it asks for approval of the plan after the analysis, then does these on its own, and also answers reviews and explains unrelated CI failures on its own PRs.
 - Other milestones: `cjboard note KEY "<one short Korean line>"`. No per-step chatter, no secrets. If `cjboard` is missing or
   the board is down, skip silently.
 
