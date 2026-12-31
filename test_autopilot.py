@@ -1,5 +1,8 @@
 """Decisions of the autopilot. Run: python3 test_autopilot.py"""
+import json
 import os
+import shutil
+import tempfile
 import agent
 import autopilot as ap
 
@@ -91,11 +94,33 @@ def sent(*texts):
 eq("style note goes with the user's words", sent("B로 해"), "B로 해" + agent.STYLE_NOTE)
 eq("style note hidden in the chat", lines("user", sent("B로 해")), [("user", "B로 해")])
 eq("no style note on board messages and slash commands", (sent("[보드] 이어서"), sent("/compact")), ("[보드] 이어서", "/compact"))
+
+
+def freshened(flags):
+    home, agent.HOME = agent.HOME, tempfile.mkdtemp()
+    try:
+        d = os.path.join(agent.HOME, ".claude/jobs/ab")
+        os.makedirs(d)
+        with open(d + "/state.json", "w") as f:
+            json.dump({"respawnFlags": flags, "x": 1}, f)
+        agent.fresh_options({"id": "ab"})
+        agent.fresh_options({"id": "none"})
+        with open(d + "/state.json") as f:
+            return json.load(f)
+    finally:
+        shutil.rmtree(agent.HOME)
+        agent.HOME = home
+
+
+eq("old options replaced", freshened(["-n", "t", "--permission-mode", "auto", "--allowedTools", "a", "--disallowedTools", "Bash(git push:*)"]),
+   {"respawnFlags": ["-n", "t"] + agent.MODE, "x": 1})
+eq("not a session of ours", freshened(["-n", "t", "--permission-mode", "plan"])["respawnFlags"], ["-n", "t", "--permission-mode", "plan"])
+eq("git and gh are open", [x for x in agent.DENY if "git" in x or "gh " in x], [])
 eq("analysis nudge asks for the approval", "승인 전에는" in ap.directive({"stage": "analysis", "ci": "", "todo": ""}, None, {}, 1000)[1], True)
 eq("fork url", [bool(agent.FORK_RE.search(u)) for u in ("git@github.com:InChiJun/cubrid.git", "https://github.com/CUBRID/cubrid.git")], [True, False])
 
 # ---------- the whole loop, with the servers faked ----------
-import json, shutil, tempfile, time  # noqa: E401,E402
+import time  # noqa: E402
 import server as board  # noqa: E402
 
 tmp = tempfile.mkdtemp()

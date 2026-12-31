@@ -141,6 +141,9 @@ server that holds the session; `autopilot.md` is the rule text given to the sess
   question is open. No progress for 15 min before review: two nudges, then an alert to the user.
 - Outward actions of the session: `cjboard agent push|pr|pr-body|tc-push|run-all KEY` (fork branch without force, draft PR without
   reviewers, description of the own open PR, `tc/pr-N`, `/run all`). No merge, approval, reviewer, other comment or JIRA change.
+- Orders of the user in the chat (2026-12-31): JIRA, git and GitHub changes the user asks for are done by the session itself, so git/gh are not
+  denied any more; unasked, the limits above hold by the rules. `op_send` brings the saved options of older sessions up to date
+  (`respawnFlags` in `~/.claude/jobs/ID/state.json`) before it resumes them.
 - After the PR (2026-12-31): the session is also woken by inline comments of a review bot (greptile) and by plain PR comments of people
   (`said_at`), on the engine PR and its TC PRs. `cjboard agent reviews KEY` lists what I have not answered; `agent reply KEY --to ID` answers one
   item (3 answers per thread, then the user is asked; `agent seen` takes an item off the list without an answer; only the person answered may be mentioned, no `/command` line); `agent ci-comment KEY` states once

@@ -24,14 +24,13 @@ FORK_RE = re.compile(r"[:/]InChiJun/cubrid(\.git)?$")
 TC_RE = re.compile(r"[:/]CUBRID/(cubrid-testcases|cubrid-testcases-private-ex)(\.git)?$")
 BOARD_MARK = "[보드] "
 # Goes with what the user types, so that sessions that read older rules (or were compacted) follow it too. The chat hides it.
-STYLE_NOTE = "\n\n<board-note>좁은 웹 대화창에서 읽는다. `cjboard agent rules`의 '대화 답변 쓰는 법'대로 결론부터 짧고 쉬운 말로 답한다.</board-note>"
-# A guard against slips, not a sandbox (`git -C x push`, `gh api` get past prefix rules); autopilot.md states the limits.
-DENY = ["AskUserQuestion", "Bash(git push:*)"] \
-    + ["Bash(gh pr %s:*)" % x for x in ("merge", "review", "ready", "edit", "comment", "create", "close")] \
+STYLE_NOTE = "\n\n<board-note>좁은 웹 대화창에서 읽는다. `cjboard agent rules`의 '대화 답변 쓰는 법'대로 결론부터 짧고 쉬운 말로 답한다. 사용자가 시킨 JIRA·git·GitHub 작업은 직접 실행한다(같은 문서, 2026-12-31에 바뀜).</board-note>"
+# git, gh and JIRA are not denied: the user gives such orders in the chat. What a session may do unasked is in autopilot.md.
+DENY = ["AskUserQuestion"] \
     + ["Bash(cjboard %s:*)" % x for x in ("auto", "passwd", "agent start", "agent send", "agent stop", "agent finish")]
 ALLOW = ["Bash(cjboard %s:*)" % x for x in ("stage", "note", "plan", "issue", "prs", "refresh", "agent rules", "agent push", "agent pr", "agent pr-body",
                                             "agent tc-push", "agent run-all", "agent reviews", "agent reply", "agent seen", "agent ci-comment")]
-# Saved by claude and used again on every resume. Giving them on a resume would open a copy under a new id.
+# Saved by claude and used again on every resume (see fresh_options). Giving them on a resume would open a copy under a new id.
 MODE = ["--permission-mode", "auto", "--allowedTools"] + ALLOW + ["--disallowedTools"] + DENY
 ME = "InChiJun"
 MAX_REPLIES = 3  # per thread: two agents must not talk to each other forever (people post agent-written reviews too)
@@ -160,6 +159,25 @@ def op_start(b):
         return record(key, {"tree": tree, "sid": x["sessionId"], "id": x["id"], "approval": True})
 
 
+def fresh_options(x):
+    """Give a stopped session that was started with older permission options the present ones."""
+    path = os.path.join(HOME, ".claude/jobs", x["id"], "state.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        old = st["respawnFlags"]
+        new = old[:old.index("--permission-mode")] + MODE
+        if "--disallowedTools" not in old or new == old:
+            return
+        st["respawnFlags"] = new
+        with open(path + ".cjboard", "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        shutil.copymode(path, path + ".cjboard")
+        os.replace(path + ".cjboard", path)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # not stored like this any more: the session goes on with its old options
+
+
 def op_send(b):
     """Deliver messages [{id, text}] as one turn. {"sent": false} when the session is busy and `interrupt` is not set.
     Delivered ids are remembered here, so a repeat after a lost answer is not delivered again."""
@@ -180,6 +198,8 @@ def op_send(b):
                 if x.get("status") == "busy" and not b.get("interrupt"):
                     return {"sent": False}
                 stop(x)
+            if x:
+                fresh_options(x)
             out = sh(["claude", "--bg", "--resume", sid, "--", text], cwd=b.get("tree") or HOME, timeout=120)
             m = re.search(r"started a copy as ([0-9a-f]+)", out)
             if not m:
