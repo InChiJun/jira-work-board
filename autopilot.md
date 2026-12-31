@@ -7,6 +7,7 @@
 사용자가 2026-12-24에 자동 진행 세션에만 허락했다. CLAUDE.md의 "승인 후에 한다"보다 이 허락이 우선한다. 반드시 아래 명령으로만 한다.
 - `cjboard agent push KEY`: 엔진 브랜치를 fork에 push (force push 불가. develop은 rebase하지 말고 merge)
 - `cjboard agent pr KEY --title "[KEY] ..." --body-file FILE`: draft PR 등록, 리뷰어 없음
+- `cjboard agent pr-body KEY --body-file FILE`: 자기 엔진 PR의 설명 교체. 제목, 리뷰어, draft 상태는 바꾸지 않는다. 고치기 전에 지금 설명을 읽어 사용자가 직접 고친 내용을 지우지 않는다 (2026-12-31 허락)
 - `cjboard agent tc-push KEY`: TC worktree 안에서 실행. `tc/pr-<PR번호>` 브랜치에 push
 - `cjboard agent run-all KEY`: 엔진 PR에 `/run all`
 - `cjboard agent ci-comment KEY --body-file FILE`: run all 실패가 PR과 무관하다는 판정을 엔진 PR에 코멘트. run 한 번에 하나 (2026-12-31 허락)

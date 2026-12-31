@@ -139,8 +139,8 @@ server that holds the session; `autopilot.md` is the rule text given to the sess
   terminal is dropped by a delivery, so board instructions wait while one is attached.
 - Board instructions (`directive()`, prefixed `[보드]`) are sent once per signature (head, CI time, review time), never while a
   question is open. No progress for 15 min before review: two nudges, then an alert to the user.
-- Outward actions of the session: `cjboard agent push|pr|tc-push|run-all KEY` (fork branch without force, draft PR without
-  reviewers, `tc/pr-N`, `/run all`). No merge, approval, reviewer, other comment or JIRA change.
+- Outward actions of the session: `cjboard agent push|pr|pr-body|tc-push|run-all KEY` (fork branch without force, draft PR without
+  reviewers, description of the own open PR, `tc/pr-N`, `/run all`). No merge, approval, reviewer, other comment or JIRA change.
 - After the PR (2026-12-31): the session is also woken by inline comments of a review bot (greptile) and by plain PR comments of people
   (`said_at`), on the engine PR and its TC PRs. `cjboard agent reviews KEY` lists what I have not answered; `agent reply KEY --to ID` answers one
   item (3 answers per thread, then the user is asked; `agent seen` takes an item off the list without an answer; only the person answered may be mentioned, no `/command` line); `agent ci-comment KEY` states once

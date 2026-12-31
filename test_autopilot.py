@@ -344,6 +344,11 @@ eq("seen", (act(agent.act_seen, "", "cubrid:review:6")[:5], act(agent.act_seen, 
 store["answered"] = []
 posts[:] = []
 eq("CI comment once per run", (act(agent.act_ci_comment, "무관")[:8], act(agent.act_ci_comment, "무관")[:8], len(posts), store["sid"]), ("CI 판정 코멘", "refused:", 1, SID))
+posts[:] = []
+eq("PR description", (act(agent.act_pr_body, "%s 설명" % K)[:8], len(posts), posts[0][0]), ("PR 설명 수정", 1, "-R"))
+eq("PR description: key, empty, mention, command", ([act(agent.act_pr_body, t)[:8] for t in ("설명", "", "%s @lee" % K, "%s\n/run all" % K)], len(posts)), (["refused:"] * 4, 1))
+agent.my_pr = lambda k: None
+eq("PR description without an open PR", act(agent.act_pr_body, "%s 설명" % K)[:8], "refused:")
 T1["reviewThreads"]["nodes"] = [thread(bot, me, bot, me, bot, me, bot)]
 eq("no endless talk with a bot", act(agent.act_reply, "네", "cubrid:thread:1")[:8], "refused:")
 shutil.rmtree(tmp)

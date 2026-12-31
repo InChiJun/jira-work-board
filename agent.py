@@ -29,7 +29,7 @@ STYLE_NOTE = "\n\n<board-note>좁은 웹 대화창에서 읽는다. `cjboard age
 DENY = ["AskUserQuestion", "Bash(git push:*)"] \
     + ["Bash(gh pr %s:*)" % x for x in ("merge", "review", "ready", "edit", "comment", "create", "close")] \
     + ["Bash(cjboard %s:*)" % x for x in ("auto", "passwd", "agent start", "agent send", "agent stop", "agent finish")]
-ALLOW = ["Bash(cjboard %s:*)" % x for x in ("stage", "note", "plan", "issue", "prs", "refresh", "agent rules", "agent push", "agent pr",
+ALLOW = ["Bash(cjboard %s:*)" % x for x in ("stage", "note", "plan", "issue", "prs", "refresh", "agent rules", "agent push", "agent pr", "agent pr-body",
                                             "agent tc-push", "agent run-all", "agent reviews", "agent reply", "agent seen", "agent ci-comment")]
 # Saved by claude and used again on every resume. Giving them on a resume would open a copy under a new id.
 MODE = ["--permission-mode", "auto", "--allowedTools"] + ALLOW + ["--disallowedTools"] + DENY
@@ -322,6 +322,19 @@ def act_pr(a):
     return "PR 올림 (draft) " + out.strip().splitlines()[-1]
 
 
+def act_pr_body(a):
+    """Replace the description of the own open engine PR. Title, reviewers and draft state stay."""
+    own_tree(a.key)
+    pr = my_pr(a.key)
+    if not pr:
+        raise AgentError("no open engine PR for " + a.key)
+    body = read_body(a)
+    if a.key not in body:
+        raise AgentError("the description must name " + a.key)
+    sh(["gh", "pr", "edit", str(pr["number"]), "-R", REPO, "--body-file", a.body_file], timeout=120)
+    return "PR 설명 수정 " + pr["url"]
+
+
 def act_tc_push(a):
     own_tree(a.key)
     pr = my_pr(a.key) or my_pr(a.key, "merged")  # the TC PR may still be in review after the engine merge
@@ -516,5 +529,5 @@ def act_ci_comment(a):
 
 
 OPS = {"list": op_list, "start": op_start, "send": op_send, "stop": op_stop, "finish": op_finish, "read": op_read}
-ACTS = {"push": act_push, "pr": act_pr, "tc-push": act_tc_push, "run-all": act_run_all,
+ACTS = {"push": act_push, "pr": act_pr, "pr-body": act_pr_body, "tc-push": act_tc_push, "run-all": act_run_all,
         "reviews": act_reviews, "reply": act_reply, "seen": act_seen, "ci-comment": act_ci_comment}
