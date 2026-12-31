@@ -1,5 +1,5 @@
 'use strict';
-// Markdown -> DOM nodes for the plan view: headings, lists, tables, code, bold, links. Text only ever becomes text nodes.
+// Markdown -> DOM nodes for the plan view and the chat: headings, lists, tables, quotes, code, bold, links. Text only ever becomes text nodes.
 window.mdNodes = (() => {
   const mk = (tag, ...kids) => { const n = document.createElement(tag); n.append(...kids); return n; };
   function inline(s) {
@@ -18,7 +18,8 @@ window.mdNodes = (() => {
   const cells = (l) => l.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((x) => x.trim().replace(/\\\|/g, '|'));
   const ITEM = /^(\s*)([-*]|\d+[.)])\s+(.*)$/;
   const isRow = (l) => /^\s*\|.*\|\s*$/.test(l || ''), isRule = (l) => /^\s*\|[\s:|-]+\|\s*$/.test(l || '');
-  return (text) => {
+  const QUOTE = /^\s*>\s?/;
+  function render(text) {
     const L = String(text).replace(/\r/g, '').split('\n'), out = [];
     let i = 0;
     while (i < L.length) {
@@ -32,6 +33,11 @@ window.mdNodes = (() => {
       }
       if ((m = /^(#{1,6})\s+(.*)$/.exec(l))) { out.push(mk('h' + Math.min(6, m[1].length + 1), ...inline(m[2]))); i++; continue; }
       if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { out.push(mk('hr')); i++; continue; }
+      if (QUOTE.test(l)) {
+        const b = [];
+        for (; i < L.length && QUOTE.test(L[i]); i++) b.push(L[i].replace(QUOTE, ''));
+        out.push(mk('blockquote', ...render(b.join('\n')))); continue;
+      }
       if (isRow(l) && isRule(L[i + 1])) {
         const head = mk('tr', ...cells(l).map((x) => mk('th', ...inline(x)))), body = mk('tbody');
         for (i += 2; isRow(L[i]); i++) body.append(mk('tr', ...cells(L[i]).map((x) => mk('td', ...inline(x)))));
@@ -60,12 +66,13 @@ window.mdNodes = (() => {
         out.push(...root.childNodes); continue;
       }
       const p = [];
-      for (; i < L.length && L[i].trim() && !/^\s*```|^#{1,6}\s/.test(L[i]) && !ITEM.test(L[i]) && !(isRow(L[i]) && isRule(L[i + 1])); i++) {
+      for (; i < L.length && L[i].trim() && !/^\s*```|^#{1,6}\s/.test(L[i]) && !ITEM.test(L[i]) && !QUOTE.test(L[i]) && !(isRow(L[i]) && isRule(L[i + 1])); i++) {
         if (p.length) p.push(mk('br'));
         p.push(...inline(L[i].trim()));
       }
       out.push(mk('p', ...p));
     }
     return out;
-  };
+  }
+  return render;
 })();

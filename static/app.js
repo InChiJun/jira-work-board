@@ -861,7 +861,9 @@ function closeChat() {
 const WHO = { user: '나', board: '보드', agent: '에이전트' };
 function chatLine(m) {
   if (m.role === 'tool') return el('div', { class: 'm by-tool', text: m.text });
-  const body = el('div', { class: 'm-body', text: m.text });
+  const body = m.role === 'user' ? el('div', { class: 'm-body', text: m.text }) : el('div', { class: 'm-body md' }, ...window.mdNodes(m.text));
+  const last = body.lastElementChild;
+  if (m.role === 'agent' && last && last.tagName === 'P' && /[?？]$/.test(last.textContent.trim())) last.className = 'ask'; // what the user has to answer
   const head = el('div', { class: 'm-head', text: `${WHO[m.role]} · ${m.wait ? '전달 대기' : shortTime(m.at)}` });
   if (m.role !== 'board' || m.text.length < 300) return el('div', { class: `m by-${m.role}${m.wait ? ' wait' : ''}` }, head, body);
   return el('details', { class: 'm by-board' }, el('summary', { text: `보드 · ${shortTime(m.at)} · ${m.text.slice(0, 80)}…` }), body);

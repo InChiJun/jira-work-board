@@ -23,6 +23,8 @@ REPO = "CUBRID/cubrid"
 FORK_RE = re.compile(r"[:/]InChiJun/cubrid(\.git)?$")
 TC_RE = re.compile(r"[:/]CUBRID/(cubrid-testcases|cubrid-testcases-private-ex)(\.git)?$")
 BOARD_MARK = "[보드] "
+# Goes with what the user types, so that sessions that read older rules (or were compacted) follow it too. The chat hides it.
+STYLE_NOTE = "\n\n<board-note>좁은 웹 대화창에서 읽는다. `cjboard agent rules`의 '대화 답변 쓰는 법'대로 결론부터 짧고 쉬운 말로 답한다.</board-note>"
 # A guard against slips, not a sandbox (`git -C x push`, `gh api` get past prefix rules); autopilot.md states the limits.
 DENY = ["AskUserQuestion", "Bash(git push:*)"] \
     + ["Bash(gh pr %s:*)" % x for x in ("merge", "review", "ready", "edit", "comment", "create", "close")] \
@@ -167,6 +169,8 @@ def op_send(b):
         if not new:
             return {"sent": True}
         text = "\n\n".join(m["text"] for m in new)
+        if not text.startswith("/") and any(not m["text"].startswith(BOARD_MARK) for m in new):
+            text += STYLE_NOTE
         for _ in range(3):
             x = find(sid)
             if x and x.get("pid"):
@@ -215,7 +219,7 @@ def parse_line(d):
     c, at, out = (d.get("message") or {}).get("content"), d.get("timestamp"), []
     for x in [{"type": "text", "text": c}] if isinstance(c, str) else c if isinstance(c, list) else []:
         if x.get("type") == "text":
-            t = re.sub(r"<system-reminder>.*?</system-reminder>", "", x.get("text") or "", flags=re.S).strip()
+            t = re.sub(r"<(system-reminder|board-note)>.*?</\1>", "", x.get("text") or "", flags=re.S).strip()
             if not t or t == "No response requested." or (d["type"] == "user" and t.startswith("<")):
                 continue
             role = "agent" if d["type"] == "assistant" else "board" if t.startswith(BOARD_MARK) else "user"

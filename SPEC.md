@@ -149,6 +149,9 @@ server that holds the session; `autopilot.md` is the rule text given to the sess
 - Repeats are safe: message ids are remembered on the agent host, a start is pinned to the server that already has it, and
   an issue with a branch or worktree of the user on any server is refused. PR closed without a merge: paused + alert.
 - Merged, TC PRs too: session stopped, untracked `build*` folders and `KEY-install` of its worktree removed; sources and conversation stay.
+- Chat: answers and board messages are drawn as Markdown (`static/md.js`), the user's words as typed; a question that ends an
+  answer is highlighted. The writing rules are in `autopilot.md`; `op_send` adds a `<board-note>` pointing to them to every
+  message of the user (not to slash commands), and the chat hides it.
 - API (login cookie or `X-CJBoard-Token`; never open): `POST /api/autopilot {enabled?, limit?}`,
   `POST /api/autopilot/<KEY>/start|pause|resume|say {text, interrupt?}`, `GET /api/autopilot/<KEY>/chat?offset=`.
   `GET /api/autopilot` and the status on the cards are public. `POST /api/autopilot/login {password}`;

@@ -1,4 +1,5 @@
 """Decisions of the autopilot. Run: python3 test_autopilot.py"""
+import os
 import agent
 import autopilot as ap
 
@@ -73,11 +74,28 @@ eq("subagent hidden", lines("assistant", [{"type": "text", "text": "x"}], isSide
 eq("tool line", lines("assistant", [{"type": "tool_use", "name": "Bash", "input": {"command": "ls", "description": "List"}}]), [("tool", "Bash List")])
 eq("resume filler hidden", lines("assistant", [{"type": "text", "text": "No response requested."}]), [])
 eq("compaction summary hidden", lines("user", "This session is being continued", isCompactSummary=True), [])
+
+
+def sent(*texts):
+    """What op_send hands to `claude` for these messages"""
+    got, keep = [], (agent.sh, agent.find, agent.record, agent.Lock)
+    agent.sh = lambda args, **kw: got.append(args[-1]) or "backgrounded x"
+    agent.find, agent.record, agent.Lock = lambda sid: None, lambda *x: {}, lambda k: open(os.devnull)
+    try:
+        agent.op_send({"sid": "0" * 8 + "-0000-0000-0000-" + "0" * 12, "messages": [{"id": str(i), "text": t} for i, t in enumerate(texts)]})
+    finally:
+        agent.sh, agent.find, agent.record, agent.Lock = keep
+    return got[0]
+
+
+eq("style note goes with the user's words", sent("B로 해"), "B로 해" + agent.STYLE_NOTE)
+eq("style note hidden in the chat", lines("user", sent("B로 해")), [("user", "B로 해")])
+eq("no style note on board messages and slash commands", (sent("[보드] 이어서"), sent("/compact")), ("[보드] 이어서", "/compact"))
 eq("analysis nudge asks for the approval", "승인 전에는" in ap.directive({"stage": "analysis", "ci": "", "todo": ""}, None, {}, 1000)[1], True)
 eq("fork url", [bool(agent.FORK_RE.search(u)) for u in ("git@github.com:InChiJun/cubrid.git", "https://github.com/CUBRID/cubrid.git")], [True, False])
 
 # ---------- the whole loop, with the servers faked ----------
-import json, os, shutil, tempfile, time  # noqa: E401,E402
+import json, shutil, tempfile, time  # noqa: E401,E402
 import server as board  # noqa: E402
 
 tmp = tempfile.mkdtemp()
