@@ -355,6 +355,34 @@ def act_pr_body(a):
     return "PR 설명 수정 " + pr["url"]
 
 
+TC_REPOS = ("CUBRID/cubrid-testcases", "CUBRID/cubrid-testcases-private-ex")
+TC_WAIT = 80  # seconds; with the push itself this stays below the 2 minutes a session's command may take
+
+
+def tc_pr_missing(key, number, repos, wait=0):
+    """None when the bot has opened the TC PRs of the engine PR, else what to do about it.
+    The bot (TC Branch Sync) creates the branch, clones for 1-2 minutes, pushes an empty commit and only then opens the TC PR.
+    A push in between makes its push fail (stale info) and no TC PR is opened, so the branch alone does not mean ready."""
+    end = time.time() + wait
+    while True:
+        # the run first: when it is completed, the list that follows is final
+        runs = json.loads(sh(["gh", "api", "-X", "GET", "repos/%s/actions/workflows/tc-branch-sync.yml/runs" % REPO,
+                              "-f", "branch=" + key, "-f", "event=pull_request_target", "-f", "per_page=1"]))["workflow_runs"]
+        left = [r for r in repos if not json.loads(sh(["gh", "pr", "list", "-R", r, "--head", "tc/pr-%d" % number,
+                                                       "--state", "open", "--json", "number"]))]
+        if not left:
+            return None
+        names = ", ".join(r.split("/")[1] for r in left)
+        if runs and runs[0]["status"] == "completed":
+            if runs[0]["conclusion"] == "success":
+                return "no open TC PR tc/pr-%d in %s" % (number, names)
+            return ("the bot failed to open the TC PR in %s. Run `gh run rerun %d --failed -R %s`, then this command again"
+                    % (names, runs[0]["id"], REPO))
+        if time.time() >= end:
+            return "the bot is still opening the TC PR in %s (1-3 minutes). Nothing was done: run this command again in a minute" % names
+        time.sleep(10)
+
+
 def act_tc_push(a):
     own_tree(a.key)
     pr = my_pr(a.key) or my_pr(a.key, "merged")  # the TC PR may still be in review after the engine merge
@@ -365,9 +393,12 @@ def act_tc_push(a):
     if not m:
         raise AgentError("run this inside a worktree of cubrid-testcases or cubrid-testcases-private-ex")
     branch = "tc/pr-%d" % pr["number"]
+    missing = tc_pr_missing(a.key, pr["number"], ["CUBRID/" + m.group(1)], TC_WAIT)
+    if missing:
+        raise AgentError(missing)
     git(top, "fetch", "-q", "origin", branch, timeout=300)
     if git(top, "merge-base", "HEAD", "FETCH_HEAD") != git(top, "rev-parse", "FETCH_HEAD"):
-        raise AgentError("HEAD must be built on top of origin/%s" % branch)
+        raise AgentError("HEAD must be built on top of origin/%s: git fetch origin %s && git rebase FETCH_HEAD" % (branch, branch))
     sh(["git", "-C", top, "push", "origin", "HEAD:refs/heads/" + branch], timeout=300)
     return "TC push: %s %s" % (m.group(1), git(top, "log", "-1", "--format=%h %s"))
 
@@ -380,6 +411,9 @@ def act_run_all(a):
     last = os.path.join(STATE, a.key + ".run")
     if os.path.exists(last) and time.time() - os.path.getmtime(last) < 900:
         raise AgentError("/run all was posted less than 15 minutes ago")
+    missing = tc_pr_missing(a.key, pr["number"], TC_REPOS)
+    if missing and not missing.startswith("no open"):  # a TC PR closed by hand does not stop a run
+        raise AgentError(missing)
     sh(["gh", "pr", "comment", str(pr["number"]), "-R", REPO, "--body", "/run all"])
     open(last, "w").close()
     return "CI 실행 (/run all) " + pr["url"]
@@ -405,7 +439,7 @@ def my_talks(key):
     if not prs:
         raise AgentError("no engine PR for " + key)
     n, found = prs[0]["number"], [(REPO, prs[0]["number"])]
-    for repo in ("CUBRID/cubrid-testcases", "CUBRID/cubrid-testcases-private-ex"):
+    for repo in TC_REPOS:
         for t in json.loads(sh(["gh", "pr", "list", "-R", repo, "--head", "tc/pr-%d" % n, "--state", "all", "--json", "number,state,changedFiles"])):
             if t["changedFiles"] and t["state"] != "CLOSED":
                 found.append((repo, t["number"]))

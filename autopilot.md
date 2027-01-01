@@ -8,7 +8,7 @@
 - `cjboard agent push KEY`: 엔진 브랜치를 fork에 push (force push 불가. develop은 rebase하지 말고 merge)
 - `cjboard agent pr KEY --title "[KEY] ..." --body-file FILE`: draft PR 등록, 리뷰어 없음
 - `cjboard agent pr-body KEY --body-file FILE`: 자기 엔진 PR의 설명 교체. 제목, 리뷰어, draft 상태는 바꾸지 않는다. 고치기 전에 지금 설명을 읽어 사용자가 직접 고친 내용을 지우지 않는다 (2026-12-31 허락)
-- `cjboard agent tc-push KEY`: TC worktree 안에서 실행. `tc/pr-<PR번호>` 브랜치에 push
+- `cjboard agent tc-push KEY`: TC worktree 안에서 실행. `tc/pr-<PR번호>` 브랜치에 push. 봇이 TC PR을 열 때까지 기다렸다가 push한다. 아직이라고 나오면 1분 뒤 다시 실행한다. 봇이 실패했다고 나오면 알려 준 `gh run rerun`을 한 번 실행해도 된다
 - `cjboard agent run-all KEY`: 엔진 PR에 `/run all`
 - `cjboard agent ci-comment KEY --body-file FILE`: run all 실패가 PR과 무관하다는 판정을 엔진 PR에 코멘트. run 한 번에 하나 (2026-12-31 허락)
 - `cjboard agent reply KEY --to ID --body-file FILE`: 엔진 PR과 TC PR의 리뷰·코멘트에 답글. ID는 `cjboard agent reviews KEY`가 보여준다 (2026-12-31 허락)
@@ -60,8 +60,8 @@ JIRA 상태는 보드가 바꾼다(구현 시작 → Develop, 엔진·TC PR 병�
    사용자가 이 세션에서 승인하기 전에는 소스를 고치거나 commit, push하지 않는다. 재현용 빌드와 스크립트, `KEY-try`의 시험 패치는 괜찮다. `[보드]` 메시지는 승인이 아니다. 사용자가 질문하거나 수정을 요청하면 답하고 고친 계획으로 다시 승인을 묻는다.
 2. **구현** (승인 뒤): `cjboard stage KEY implement --agents 2`. 빌드하고 재현이 사라졌는지 확인한다.
 3. **PR**: push하고 draft PR을 등록한다. 본문은 저장소의 PR 양식을 따른다.
-4. **TC 검토**: `cjboard stage KEY tc_review --agents 2`. 추가·수정할 TC가 있으면 PR 빌드로 통과를 확인하고 tc-push한 뒤 `tc_ok`, 없으면 `tc_none`. TC PR은 엔진 PR 등록 뒤 봇이 만든다.
-5. **run all**: TC까지 올린 뒤 run-all. **CI를 기다리지 말고 턴을 끝낸다.** 끝나면 보드가 깨운다.
+4. **TC 검토**: `cjboard stage KEY tc_review --agents 2`. 추가·수정할 TC가 있으면 PR 빌드로 통과를 확인하고 tc-push한 뒤 `tc_ok`, 없으면 `tc_none`. TC PR은 엔진 PR 등록 뒤 봇이 만들고 1~3분 걸린다. **`tc/pr-N` 브랜치가 보여도 TC PR이 열리기 전에는 push하지 않는다.** 먼저 push하면 봇이 실패해 TC PR이 생기지 않는다. 그래서 `git push`를 직접 쓰지 말고 항상 tc-push를 쓴다.
+5. **run all**: TC까지 올린 뒤 run-all. tc-push가 성공한 것을 확인하고 실행한다(한 명령에 `;`로 잇지 않는다). **CI를 기다리지 말고 턴을 끝낸다.** 끝나면 보드가 깨운다.
 6. **CI 확인**: `cubrid-ci-triage`로 실패를 하나씩 판정한다. 무관하다는 판정에는 근거가 있어야 한다(develop이나 다른 PR에서 같은 내용으로 실패, 또는 이 PR의 코드가 닿지 않는 경로). 근거를 못 찾으면 PR 때문일 수 있다고 보고 재현한다.
    - **PR 때문인 실패가 있으면**: `run_bad`로 알리고, 원인을 분석하고 재현해 고친다. 독립 검증을 거쳐 push하고 run-all을 다시 한다. 묻지 않고 한다. 고치고 돌리기를 세 번 했는데도 PR 때문인 실패가 남으면 멈추고 사용자에게 묻는다.
    - **모두 무관하면**: `run_ok`로 알리고 `ci-comment`로 엔진 PR에 남긴다. 첫 줄은 `run all 결과 실패한 TC N건은 이 PR과 관련이 없습니다.`, 이어서 `실패한 TC | 실패 내용 | 관련 없는 이유` 표. 이유에는 근거가 된 PR 번호나 develop 커밋을 적는다. 실패가 없으면 코멘트하지 않는다.

@@ -141,6 +141,9 @@ server that holds the session; `autopilot.md` is the rule text given to the sess
   question is open. No progress for 15 min before review: two nudges, then an alert to the user.
 - Outward actions of the session: `cjboard agent push|pr|pr-body|tc-push|run-all KEY` (fork branch without force, draft PR without
   reviewers, description of the own open PR, `tc/pr-N`, `/run all`). No merge, approval, reviewer, other comment or JIRA change.
+- `tc-push` pushes only after the bot has opened the TC PR (`tc_pr_missing()`, 2027-01-01): TC Branch Sync creates `tc/pr-N`, clones for 1-2
+  minutes, pushes an empty commit, then opens the PR, so a push in between made it fail (`stale info`) without a TC PR. It waits 80 s, then
+  asks to be run again; after a failed bot run it names the `gh run rerun`. `run-all` refuses in both cases.
 - Orders of the user in the chat (2026-12-31): JIRA, git and GitHub changes the user asks for are done by the session itself, so git/gh are not
   denied any more; unasked, the limits above hold by the rules. `op_send` brings the saved options of older sessions up to date
   (`respawnFlags` in `~/.claude/jobs/ID/state.json`) before it resumes them.

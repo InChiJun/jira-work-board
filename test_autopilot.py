@@ -376,6 +376,44 @@ agent.my_pr = lambda k: None
 eq("PR description without an open PR", act(agent.act_pr_body, "%s 설명" % K)[:8], "refused:")
 T1["reviewThreads"]["nodes"] = [thread(bot, me, bot, me, bot, me, bot)]
 eq("no endless talk with a bot", act(agent.act_reply, "네", "cubrid:thread:1")[:8], "refused:")
+
+
+# a TC push waits for the TC PR of the bot, not only for its branch
+def tc_wait(steps, wait=80, op=None):
+    """steps: (status, conclusion, TC PR open) per look; -> (answer, seconds waited, git pushes)"""
+    clock, seen, pushed = [0], list(steps), []
+
+    def fake_sh(args, **kw):
+        step = seen[0]
+        if args[1] == "api":
+            return json.dumps({"workflow_runs": [{"id": 5, "status": step[0], "conclusion": step[1]}] if step[0] else []})
+        if args[1:3] == ["pr", "list"]:
+            if len(seen) > 1:
+                seen.pop(0)
+            return json.dumps([{"number": 1}] if step[2] else [])
+        pushed.append(args)
+        return ""
+    old = agent.sh, agent.git, agent.time, agent.my_pr
+    agent.sh = fake_sh
+    agent.git = lambda top, *a, **kw: "git@github.com:CUBRID/cubrid-testcases-private-ex.git" if a[0] == "remote" else "x"
+    agent.time = type("T", (), {"time": staticmethod(lambda: clock[0]), "sleep": staticmethod(lambda n: clock.__setitem__(0, clock[0] + n))})
+    agent.my_pr = lambda k, state="open": {"number": 7, "url": "U"}
+    try:
+        try:
+            r = op(type("A", (), {"key": K})) if op else agent.tc_pr_missing(K, 7, agent.TC_REPOS[:1], wait)
+        except agent.AgentError as e:
+            r = "refused: %s" % e
+        return r, clock[0], len(pushed)
+    finally:
+        agent.sh, agent.git, agent.time, agent.my_pr = old
+
+
+BUSY, READY, FAILED = ("in_progress", None, False), ("in_progress", None, True), ("completed", "failure", False)
+eq("TC PR open", tc_wait([READY]), (None, 0, 0))
+eq("TC push waits for the PR", (lambda r: (r[0][:8], r[1:]))(tc_wait([(None, None, False), BUSY, BUSY, READY], op=agent.act_tc_push)), ("TC push:", (30, 1)))
+eq("TC push gives up without a push", (lambda r: ("still opening" in r[0], r[1:]))(tc_wait([BUSY], op=agent.act_tc_push)), (True, (80, 0)))
+eq("bot failed: names the rerun", (lambda r: ("gh run rerun 5 --failed" in r[0], r[1:]))(tc_wait([BUSY, FAILED], op=agent.act_tc_push)), (True, (10, 0)))
+eq("run all before the TC PR", (lambda r: (r[0][:8], r[1:]))(tc_wait([BUSY], op=agent.act_run_all)), ("refused:", (0, 0)))
 shutil.rmtree(tmp)
 print("test_autopilot: %s" % ("%d failed" % len(bad) if bad else "ok"))
 raise SystemExit(1 if bad else 0)
